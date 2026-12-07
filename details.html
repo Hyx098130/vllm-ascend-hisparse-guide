@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="GLM 在 vLLM Ascend 中开启 HiSparse 前后的 Decode 路径、KV 缓存生命周期和性能对照。">
+  <title>HiSparse 技术明细 · vLLM Ascend</title>
+  <link rel="stylesheet" href="deck.css">
+  <style>
+    .detail-top { position: sticky; top: 0; z-index: 2; background: var(--surface); border-bottom: 1px solid var(--line); }
+    .detail-top-inner, .detail-main { width: min(100% - 3rem, 66rem); margin-inline: auto; }
+    .detail-top-inner { min-height: 4rem; display: flex; justify-content: space-between; align-items: center; gap: .45rem 1.5rem; flex-wrap: wrap; padding-block: .5rem; }
+    .detail-back { font-weight: 700; text-decoration: none; }
+    .detail-nav { display: flex; gap: .45rem 1.1rem; flex-wrap: wrap; align-items: center; }
+    .detail-nav a { color: var(--muted); font-size: .91rem; text-decoration: none; }
+    .detail-nav a:hover, .detail-back:hover { text-decoration: underline; }
+    .detail-main { padding-block: clamp(2rem, 5vw, 4.5rem); }
+    .detail-title { color: var(--accent-deep); font-size: clamp(2rem, 5vw, 3.8rem); letter-spacing: -.04em; }
+    .detail-lead { max-width: 43rem; margin-top: .85rem; color: var(--muted); font-size: clamp(1rem, 2.5vw, 1.2rem); }
+    .detail-section { margin-top: clamp(2.7rem, 6vw, 4.5rem); }
+    .detail-section h2 { font-size: clamp(1.5rem, 3vw, 2.2rem); letter-spacing: -.025em; }
+    .detail-section h3 { margin-top: 1.35rem; }
+    .detail-section p { max-width: 56rem; margin-top: .7rem; }
+    .detail-section li + li { margin-top: .5rem; }
+    .detail-section ul, .detail-section ol { padding-inline-start: 1.4rem; }
+    .detail-ref { color: var(--muted); font-size: .9rem; }
+    .detail-table { overflow: auto; max-width: 100%; margin-block: .95rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--surface); }
+    .detail-table table { width: 100%; min-width: 35rem; border-collapse: collapse; text-align: left; }
+    .detail-table th, .detail-table td { padding: .65rem .95rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    .detail-table thead th { background: var(--accent-soft); color: var(--accent-deep); }
+    .detail-table tr:last-child > * { border-bottom: 0; }
+    .detail-table tbody th { min-width: 7rem; color: var(--ink); }
+    .detail-note { margin-top: 1.15rem; padding: .75rem 1rem; border-inline-start: .24rem solid var(--accent); background: var(--accent-soft); }
+    .detail-note p:first-child { margin-top: 0; }
+    @media (max-width: 42rem) {
+      .detail-top-inner, .detail-main { width: calc(100% - 2rem); }
+      .detail-top-inner { align-content: center; }
+      .detail-nav { flex-basis: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="detail-top">
+    <div class="detail-top-inner">
+      <a class="detail-back" id="detail-back" href="index.html#slide=1">← 返回演示</a>
+      <nav class="detail-nav" aria-label="技术明细目录">
+        <a href="#decode">Decode 流程</a>
+        <a href="#memory">缓存生命周期</a>
+        <a href="#evidence">实测与方法</a>
+        <a href="#sources">部署与资料</a>
+      </nav>
+    </div>
+  </header>
+  <main class="detail-main">
+    <h1 class="detail-title">HiSparse 技术明细</h1>
+    <p class="detail-lead">GLM 的稀疏索引器先选出要关注的位置。HiSparse 按这些位置在缓存里查找主 KV，在 NPU 上缺失的行才从主机内存取回。</p>
+
+    <section class="detail-section" id="decode" aria-labelledby="decode-title">
+      <h2 id="decode-title">同一个 Decode 步骤</h2>
+      <p>假设两侧使用同一 GLM 与 KV 精度，关闭侧使用普通 NPU 驻留 SFA。表中第 1 至 4 步发生在模型层内，第 5 步发生在完整前向结束以后。</p>
+      <div class="detail-table" tabindex="0" role="region" aria-label="HiSparse 开关前后的 Decode 流程">
+        <table>
+          <thead><tr><th scope="col">当前操作</th><th scope="col">关闭 HiSparse</th><th scope="col">开启 HiSparse</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">1. 写 KV</th><td>把当前输入 token 的主 KV 写入 NPU 常规缓存。有独立索引器的层也更新索引缓存。</td><td>把主 KV 写入 NPU 的 Resident 缓存，索引缓存按同样的规则更新。主 KV 另由连接器镜像到 Host。</td></tr>
+            <tr><th scope="row">2. 选位置</th><td>索引器用当前查询给可见位置打分，得到逻辑 Top‑K。</td><td>运行相同的选择逻辑。共享索引结果的层可以复用上一索引层的 Top‑K。</td></tr>
+            <tr><th scope="row">3. 找主 KV</th><td>通过设备块表定位 HBM 里的选中行。</td><td>依次检查 Resident 和 Hot。两处都找不到的行从 Host 回填到 Hot，再得到注意力所需的物理行号。</td></tr>
+            <tr><th scope="row">4. 算注意力</th><td>用选中的主 KV 做稀疏注意力。</td><td>用相同逻辑位置的主 KV 做稀疏注意力。</td></tr>
+            <tr><th scope="row">5. 采样</th><td>从输出分数选出下一个 token。</td><td>同样采样。这个新输出 token 的 KV 会在它作为后续输入时计算。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>在 MTP 等投机解码场景，一次验证可包含同一请求的多个查询 token。判定 Hot 淘汰前，解析器一起考虑这些查询选中的行，保护本轮其他查询仍需要的数据。</p>
+      <p class="detail-ref">源码入口 <a href="https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/sfa_v1.py">普通 SFA 路径</a> · <a href="https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/sfa_hisparse.py">HiSparse 物理索引与注意力路径</a></p>
+    </section>
+
+    <section class="detail-section" id="memory" aria-labelledby="memory-title">
+      <h2 id="memory-title">缓存生命周期与显存占用</h2>
+      <ul>
+        <li><strong>写入与镜像。</strong> 有效主 KV 先写设备端的 Resident，再按连接器流程镜像到 Host。当前查询可以读取本轮写入的 Resident。设备有余量时可以保留更早的 Resident 数据。</li>
+        <li><strong>释放与回填。</strong> HBM 紧张时，已经获得 Host 副本的旧页可让出设备空间。后来若某条旧行被选中，解析器按行回填缺失数据。Hot 缓存可以跨步复用，换出其中一行后 Host 副本仍可供后续读取。</li>
+        <li><strong>索引缓存。</strong> 活跃请求的 Indexer KV 仍在 NPU 上，索引器可以从完整的可见上下文中选位置。设备预算还要容纳 Resident、Hot、索引缓存以及算子工作空间，主机则要为主 KV 副本保留容量。</li>
+      </ul>
+      <p>以单层、单查询、128K 个可见位置、每步选约 2K 个位置为例。两侧都只把这 2K 行主 KV 交给注意力。关闭侧要让全部 128K 行常驻 HBM。开启侧可释放部分已有 Host 副本的旧行，显存节省量由驻留量、Hot 池大小及部署配置决定。</p>
+      <div class="detail-note"><p><strong>两种拷贝的方向相反。</strong> Host → NPU 回填增加本步获取缺失 KV 的开销。NPU → Host 镜像给有效的新主 KV 留副本。一次 Decode 的 Host 回填量可以为零，同时产生写回。</p></div>
+      <h3>P/D 分离</h3>
+      <p>在 Mooncake MemFabric 的已合入路径中，普通 Prefill 仍产生主 KV 和 Indexer KV。Decode 侧将主 KV 直接拉到自己的 Host Source，Indexer KV 进入每个 Rank 的 NPU。之后 Decode 仍按 Resident、Hot、Host 的顺序处理取数。该路径与同进程下从 Resident 镜像的初始化路径各有传输配置。</p>
+      <p class="detail-ref"><a href="https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/hisparse.html#working-principle">Ascend 工作原理</a> · <a href="https://docs.vllm.ai/en/latest/design/hisparse/#indexer-kv-offloading">Indexer KV 的独立生命周期</a> · <a href="https://github.com/vllm-project/vllm-ascend/pull/22109">Mooncake MemFabric P/D 实现</a></p>
+    </section>
+
+    <section class="detail-section" id="evidence" aria-labelledby="evidence-title">
+      <h2 id="evidence-title">实测与对照方法</h2>
+      <p>Ascend 合并 PR 的 A5 对照使用 GLM‑5.2 W4A8C8、TP8、MTP3、C8 KV 和 32K 输入／8K 输出。固定并发点先预热一次，再计入两轮。TPOT 为平均每生成一个输出 token 的耗时。</p>
+      <div class="detail-table" tabindex="0" role="region" aria-label="A5 固定并发 TPOT 对照">
+        <table>
+          <thead><tr><th scope="col">并发</th><th scope="col">开启后的平均 TPOT 变化</th><th scope="col">HiSparse 软件计数器</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">4</th><td>+2.19%</td><td>零 miss</td></tr>
+            <tr><th scope="row">8</th><td>+6.13%</td><td>有 miss</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>固定并发测试里，两侧完整输出 token IDs 和 MTP 计数吻合。独立的单波容量检查里，关闭并发 9、开启并发 25 均完成且无抢占。这些是指定源码快照上的完成点，最大稳定并发仍取决于实测环境。</p>
+      <ol>
+        <li><strong>定并发测延迟。</strong> 固定软件版本、拓扑、权重和两类 KV 精度、输入 token IDs、输出预算、采样和 MTP 配置。从相同的热身和前缀缓存状态出发，对比 TPOT、尾延迟和 Host miss 增量。</li>
+        <li><strong>扫描并发测容量。</strong> 记录达到同一延迟目标时的最大持续并发、输出吞吐和抢占次数，同时记录 HBM、Host 池和 Hot 池的实际占用。</li>
+        <li><strong>对齐指标窗口。</strong> 用 <code>vllm:hisparse_cache_misses_total</code> 在测试窗口的增量看软件 miss。读数为零时，选中的行可能全部位于 NPU。测真实传输时间和流量还需要设备侧 profiling。</li>
+      </ol>
+      <p class="detail-ref"><a href="https://github.com/vllm-project/vllm-ascend/pull/20926">A5 实验条件与原始数值</a> · <a href="https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/hisparse.html#verifying-the-feature">Ascend 指标说明</a></p>
+    </section>
+
+    <section class="detail-section" id="sources" aria-labelledby="sources-title">
+      <h2 id="sources-title">部署边界与资料</h2>
+      <ul>
+        <li>Ascend 当前指南面向 Model Runner V2 上受支持的稀疏 RoPE MLA/SFA 模型，要求 eager Host mirroring。SFA 的 Top‑K 应为 128 的倍数。</li>
+        <li>A2/A3 需要 arch22 自定义算子，走 INT8 C8。950PR/950DT 需要支持 SIMT 的 CANN 9.2 工具链及目标算子，支持 BF16 或原生 E4M3FN C8。指南允许在 950PR/950DT 上分别选择 Main 与 Indexer KV 的 dtype。</li>
+        <li>单实例可按请求做 PCP 分片。指南的逐层 P/D 传输使用 eager Prefill，P、D 的 TP 相等且两侧 PP、PCP、DCP 均为 1。HiSparse 与 <code>additional_config.sparse_kv_offload_config.enabled</code> 互斥。</li>
+      </ul>
+      <ul>
+        <li><a href="https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/hisparse.html">vLLM Ascend 官方指南与启动示例</a></li>
+        <li><a href="https://docs.vllm.ai/en/latest/design/hisparse/">vLLM 本地 KV 卸载设计</a></li>
+        <li><a href="https://vllm.ai/blog/2026-09-08-glm53-part1-hybrid-sparse-offloading">vLLM 团队的 GLM‑5.3 Hybrid HiSparse 说明</a></li>
+        <li><a href="https://arxiv.org/abs/2608.07009">HiSparse 论文</a></li>
+      </ul>
+    </section>
+  </main>
+  <script>
+    const from = new URLSearchParams(window.location.search).get('from');
+    if (from !== null && /^[1-9]\d{0,2}$/.test(from)) {
+      document.getElementById('detail-back').href = `index.html#slide=${from}`;
+    }
+  </script>
+</body>
+</html>

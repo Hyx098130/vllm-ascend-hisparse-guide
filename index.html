@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="逐步对比 GLM 在 vLLM-Ascend 中开启和关闭 HiSparse 时的 Decode，交互查看 KV 命中、回填、并发和延迟。">
+  <meta name="theme-color" content="#f5f8fb">
+  <title>HiSparse｜vLLM-Ascend 技术讲解</title>
+  <link rel="stylesheet" href="deck.css">
+  <script src="deck.js" defer></script>
+  <script src="demos.js" defer></script>
+</head>
+<body class="deck-page">
+  <header class="topbar">
+    <div class="frame header-grid">
+      <a class="wordmark" href="#slide=1" aria-label="HiSparse 封面"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>HiSparse<span class="brand-sub">/ vLLM-Ascend</span></a>
+      <nav id="stages" class="stage-nav" aria-label="章节导航">
+        <a href="#slide=2" data-stage="contents">目录</a>
+        <a href="#slide=3" data-stage="mechanism">核心机制</a>
+        <a href="#slide=4" data-stage="decode">Decode 对照</a>
+        <a href="#slide=7" data-stage="performance">性能</a>
+        <a href="#slide=10" data-stage="implementation">实现与部署</a>
+      </nav>
+      <a class="top-source" href="details.html?from=1#sources" id="source-link">资料与源码</a>
+    </div>
+  </header>
+
+  <main id="deck" class="frame" aria-label="HiSparse 翻页讲解">
+    <section class="slide hero" aria-labelledby="cover-title" data-stage="cover" data-label="封面">
+      <div class="hero-copy">
+        <p class="kicker">vLLM-Ascend · GLM 推理</p>
+        <h1 id="cover-title">HiSparse<span>长上下文怎样解码</span></h1>
+        <p class="intro">跟着同一个 token 走两遍 Decode，看开启和关闭 HiSparse 时，GLM 如何选中历史位置，又从哪里取回 KV。</p>
+        <div class="actions">
+          <a class="button primary" href="#slide=2">进入目录</a>
+          <a class="button secondary" href="#slide=6">查看两步演示</a>
+        </div>
+      </div>
+      <div class="hero-figure" aria-label="Top-K 选中的行由 NPU Resident、NPU Hot 或主机内存提供">
+        <div class="hero-figure-head"><span>GLM 稀疏注意力</span><strong>Top‑K</strong></div>
+        <div class="hero-pools">
+          <div class="hero-pool"><span><strong>Resident</strong><small>NPU · 近期写入及仍驻留的行</small></span><b>原位读</b></div>
+          <div class="hero-pool"><span><strong>Hot</strong><small>NPU · 此前从 Host 取回的行</small></span><b>复用</b></div>
+          <div class="hero-pool host"><span><strong>Host</strong><small>主机内存 · 主 KV 副本</small></span><b>按需回填</b></div>
+        </div>
+        <p class="figure-caption">两处 NPU 缓存都缺，才从 Host 回搬。</p>
+      </div>
+    </section>
+
+    <section class="slide" aria-labelledby="toc-title" data-stage="contents" data-label="目录" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">阅读路线</p><h2 id="toc-title">目录</h2><p>从一个 Decode 步骤读起，逐层展开数据流、性能取舍与源码。</p></div>
+      </div>
+      <ol class="contents">
+        <li><a href="#slide=3"><span>核心机制</span><strong>为什么同样只读 Top‑K，显存占用可以不同</strong><span aria-hidden="true">03</span></a></li>
+        <li><a href="#slide=4"><span>Decode 对照</span><strong>从写入当前 token，到两次连续解码</strong><span aria-hidden="true">04–06</span></a></li>
+        <li><a href="#slide=7"><span>性能</span><strong>容量怎么算，什么时候会回搬，实测表现如何</strong><span aria-hidden="true">07–09</span></a></li>
+        <li><a href="#slide=10"><span>实现与部署</span><strong>源码入口、投机解码与 Ascend 适配</strong><span aria-hidden="true">10</span></a></li>
+      </ol>
+    </section>
+
+    <section class="slide" aria-labelledby="mechanism-title" data-stage="mechanism" data-label="核心机制" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">核心机制</p><h2 id="mechanism-title">选位置和读主 KV，是两件事</h2><p>HiSparse 调整的是 Main KV 在 NPU 和主机内存之间的存放方式。</p></div>
+        <a class="button secondary" href="details.html?from=3#memory">缓存生命周期</a>
+      </div>
+      <div class="pipeline" aria-label="先索引出 Top-K 位置，再取对应主 KV，最后算注意力">
+        <div><small>NPU 上的索引器</small><strong>读取 Indexer KV</strong><span>用当前查询给可见位置打分</span></div>
+        <i aria-hidden="true"></i>
+        <div><small>选取结果</small><strong>Top‑K 位置编号</strong><span>每一步都可能选到不同的历史位置</span></div>
+        <i aria-hidden="true"></i>
+        <div><small>NPU 上的注意力</small><strong>读取对应 Main KV</strong><span>只对选中的位置做稀疏注意力</span></div>
+      </div>
+      <div class="pair">
+        <article class="explain-card"><h3>关闭 HiSparse</h3><p>虽然每步只读 K 行主 KV，下一步可能选中任意可见位置。普通 SFA 因此让整段历史的主 KV 常驻 NPU 显存。</p></article>
+        <article class="explain-card tint"><h3>开启 HiSparse</h3><p>旧主 KV 有了 Host 副本后，显存紧张时可以回收旧页。活跃请求的索引缓存留在 NPU，仍可选中这些旧位置。</p></article>
+      </div>
+      <p class="slide-note">对照口径为同一个支持的 GLM 稀疏注意力模型、相同 KV 精度，关闭侧采用普通 NPU 驻留 SFA。</p>
+    </section>
+
+    <section class="slide" aria-labelledby="off-title" data-stage="decode" data-label="关闭 HiSparse" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">Decode 对照 · 关闭 HiSparse</p><h2 id="off-title">整段主 KV 常驻，选中哪行就读哪行</h2><p>以一轮处理已采样 token 的前向为例。注意力层先写当前 token 自己的 KV，整轮结束才采样下一个 token。</p></div>
+        <button class="button secondary" type="button" data-dialog="source-off">普通 SFA 源码</button>
+      </div>
+      <ol class="sequence">
+        <li><div><strong>写入当前 token 的数据</strong><span>计算当前查询，把本 token 的主 KV 及负责的索引 Key 写入 NPU 缓存。</span></div></li>
+        <li><div><strong>选出 Top‑K</strong><span>索引器对可见位置打分，或复用共享索引层已经算好的位置编号。</span></div></li>
+        <li><div><strong>按页表定位并读取主 KV</strong><span>把位置编号映射到设备缓存的实际地址。被选中的行都能从 HBM 读取。</span></div></li>
+        <li><div><strong>执行稀疏注意力，完成整轮前向和采样</strong><span>注意力只使用选中的行。预测出的下一个 token 在后续前向才形成自己的 KV。</span></div></li>
+      </ol>
+      <a class="text-link" href="#slide=5">对照开启后的同一轮</a>
+    </section>
+
+    <section class="slide" aria-labelledby="on-title" data-stage="decode" data-label="开启 HiSparse" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">Decode 对照 · 开启 HiSparse</p><h2 id="on-title">Top‑K 之后，先定位，再按需回填</h2><p>当前主 KV 写入 Resident。选取逻辑继续用 NPU 上的索引缓存，变化发生在主 KV 取数环节。</p></div>
+        <div class="actions"><button class="button secondary" type="button" data-dialog="source-on">回填源码</button><a class="button secondary" href="details.html?from=5#decode">完整步骤</a></div>
+      </div>
+      <div class="resolver" aria-label="Resident 命中原位读，Hot 命中复用，否则从 Host 回填 Hot">
+        <div class="resolver-item"><span class="tag">Resident 命中</span><strong>从原位置读</strong><p>本步写入和仍驻留的历史主 KV 都可能在这里。</p></div>
+        <div class="resolver-item"><span class="tag">Hot 命中</span><strong>复用之前回填的行</strong><p>相邻步骤重复选中同一个历史位置时，有机会省掉再次回搬。</p></div>
+        <div class="resolver-item missed"><span class="tag">两处都缺</span><strong>Host 回填到 Hot</strong><p>只搬本轮选中但缺失的行。Hot 满时可替换可淘汰的旧行。</p></div>
+      </div>
+      <div class="callout"><strong>三条路径最后都交给 NPU 稀疏注意力</strong><p>解析器返回对应的设备行位置。新 KV 的 NPU → Host 镜像与本步缺失行的 Host → NPU 回搬是两个方向。</p></div>
+      <button class="text-button" type="button" data-dialog="mtp">展开看 MTP 多 token 验证</button>
+    </section>
+
+    <section class="slide" aria-labelledby="demo-title" data-stage="decode" data-label="两步交互演示" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">Decode 对照 · 交互演示</p><h2 id="demo-title">连续两步 Decode，哪一行需要搬？</h2><p>观察第二步怎样复用第一步刚回填的一行。这里把一个请求的一层缩小为 Top‑3，Hot 初始有 #4 和 #7。</p></div>
+        <a class="button secondary" href="details.html?from=6#decode">查看完整对照</a>
+      </div>
+      <div id="decode-demo"></div>
+      <p class="slide-note">位置号、Top‑3 和三行 Hot 均为示意。实际 Ascend SFA 的 Top‑K 配置须为 128 的倍数。</p>
+    </section>
+
+    <section class="slide" aria-labelledby="memory-title" data-stage="performance" data-label="显存与并发" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">性能 · 显存与并发</p><h2 id="memory-title">每步读 2K 行，为什么要存 128K 行？</h2><p>以 128K 上下文、每步选 2K 的单层示意为例。两边做注意力时读到的选中行数相同。</p></div>
+        <a class="button secondary" href="details.html?from=7#memory">查看容量限制</a>
+      </div>
+      <div class="memory-compare" role="group" aria-label="关闭和开启 HiSparse 时历史主 KV 放置的对比">
+        <article class="explain-card"><h3>关闭 HiSparse</h3><p class="memory-number">128K <small>行主 KV</small></p><div class="memory-strip memory-full">全部常驻 NPU HBM</div><p>每个长请求都占用与其上下文长度对应的主 KV 容量。</p></article>
+        <article class="explain-card tint"><h3>开启 HiSparse</h3><p class="memory-number">128K <small>行主 KV 仍可访问</small></p><div class="memory-strip memory-split">Resident / Hot 在 HBM · 历史有 Host 副本</div><p>显存有压力时可释放已备份的旧页。实际 HBM 还要容纳索引、工作区和其他状态。</p></article>
+      </div>
+      <div class="callout"><strong>释放主 KV 的 HBM，才能同时容纳更多长请求</strong><p>示意中的 2K 是每步选取量。Hot 容量和实际显存节省量另由实现与部署决定。</p></div>
+    </section>
+
+    <section class="slide" aria-labelledby="miss-title" data-stage="performance" data-label="回搬与延迟" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">性能 · 命中和回搬</p><h2 id="miss-title">选中行数固定，回搬量随命中率变化</h2><p>把本轮已在 NPU 的行数调高，就能看到 Host → NPU 需要补多少行。两种命中都计入 NPU 命中。</p></div>
+        <a class="button secondary" href="details.html?from=8#evidence">线上指标与测法</a>
+      </div>
+      <div id="capacity-demo"></div>
+      <div class="callout"><strong>回搬是 Decode 关键路径的一部分</strong><p>缺的行要先就绪，注意力才能读取。单 token 延迟还受解析、主机链路、批大小等影响。能容纳的并发和单 token 延迟要分开看。</p></div>
+    </section>
+
+    <section class="slide" aria-labelledby="measurement-title" data-stage="performance" data-label="Ascend 实测" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">性能 · Ascend PR 实测</p><h2 id="measurement-title">把单 token 耗时和并发容量分开测</h2><p>合入 PR 的 Ascend 950（A5）历史版本数据。GLM‑5.2 W4A8C8，TP8 / MTP3，32K 输入和 8K 输出。</p></div>
+        <a class="button secondary" href="details.html?from=9#evidence">查看实验边界</a>
+      </div>
+      <div class="measurement-grid">
+        <article class="explain-card"><h3>固定并发，比较平均 TPOT</h3>
+          <table class="compact-table"><thead><tr><th scope="col">并发</th><th scope="col">PR 报告的 miss</th><th scope="col">开启后变化</th></tr></thead><tbody><tr><td>4</td><td>0</td><td>+2.19%</td></tr><tr><td>8</td><td>有</td><td>+6.13%</td></tr></tbody></table>
+          <p>TPOT 衡量每输出 token 的平均耗时。miss 来自软件计数。</p>
+        </article>
+        <article class="explain-card tint"><h3>单波容量检查，无抢占完成</h3>
+          <dl class="test-points"><div><dt>关闭</dt><dd>9</dd></div><div><dt>开启</dt><dd>25</dd></div></dl>
+          <p>两组是独立记录到的并发测试点，适用范围是该模型、配置、工作负载和源码版本。</p>
+        </article>
+      </div>
+      <p class="slide-note"><a href="https://github.com/vllm-project/vllm-ascend/pull/20926">Ascend HiSparse 实现 PR #20926</a></p>
+    </section>
+
+    <section class="slide" aria-labelledby="implementation-title" data-stage="implementation" data-label="实现与部署" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">实现与部署</p><h2 id="implementation-title">从数据流定位到代码和配置</h2><p>沿着写入、选取、回填和注意力的顺序核查。具体硬件、KV 格式及 P/D 组合以 Ascend 版本文档为准。</p></div>
+      </div>
+      <div class="reference-grid">
+        <article class="explain-card"><h3>普通 SFA</h3><p>看当前主 KV 的写入、索引结果的选取或复用，以及 SFA 调用。</p><button class="text-button" type="button" data-dialog="source-off">打开源码卡片</button></article>
+        <article class="explain-card"><h3>HiSparse Decode</h3><p>看 <code>cache.swap_in</code> 把逻辑 Top‑K 变成设备行，再进入注意力。</p><button class="text-button" type="button" data-dialog="source-on">打开源码卡片</button></article>
+        <article class="explain-card"><h3>投机解码</h3><p>同一请求的多个验证查询联合解析，保护当前还会使用的 Hot 行。</p><button class="text-button" type="button" data-dialog="mtp">展开 MTP 详情</button></article>
+        <article class="explain-card"><h3>Ascend 适配</h3><p>查看 Model Runner V2、A2/A3 与 Ascend 950 的限制，以及可用指标。</p><a class="text-link" href="details.html?from=10#sources">查看部署与出处</a></article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="deck-footer">
+    <div class="frame footer-grid">
+      <button class="page-button" id="previous" type="button"><span aria-hidden="true">‹</span> 上一页</button>
+      <div class="page-center"><div class="page-dots" id="page-dots" aria-label="跳转页码"></div><output id="page" aria-live="polite">1 / 10</output></div>
+      <button class="page-button" id="next" type="button">下一页 <span aria-hidden="true">›</span></button>
+    </div>
+  </footer>
+
+  <dialog id="technical-dialog" aria-labelledby="dialog-title">
+    <div class="dialog-heading"><h2 id="dialog-title"></h2><form method="dialog"><button class="button secondary" type="submit" autofocus>关闭</button></form></div>
+    <div id="dialog-content"></div>
+  </dialog>
+
+  <template id="source-off">
+    <h3>普通 SFA 前向</h3>
+    <p>普通路径把主 KV 写入设备缓存。负责产生索引结果的层会更新 Indexer Key 并选 Top‑K，其余支持共享的层可复用结果。</p>
+    <pre><code>store_current_kv(current_token, npu_kv_cache)
+positions = select_or_reuse_topk(query, indexer_kv)
+output = sparse_attention(query, npu_kv_cache, block_table, positions)</code></pre>
+    <p class="slide-note">简化伪代码。源码包含 C8、并行和其他分支。</p>
+    <a href="https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/sfa_v1.py">打开 vllm_ascend/attention/sfa_v1.py</a>
+  </template>
+  <template id="source-on">
+    <h3>HiSparse 的 Decode 取数分支</h3>
+    <p>设备侧解析器处理已有的逻辑位置索引。物理地址可以来自 Resident 或 Hot；缺失行从 Host 回填到 Hot 后再提供给注意力。</p>
+    <pre><code>positions = select_or_reuse_topk(query, indexer_kv)
+# 解析 Resident、Hot；缺失时从 Host 回填到 Hot
+physical_rows = cache.swap_in(request, positions)
+output = _attention_physical(query, physical_cache, physical_rows)</code></pre>
+    <p class="slide-note">简化伪代码。实际代码由 <code>cache.swap_in</code> 取得设备索引，再传给 <code>_attention_physical</code>。</p>
+    <a href="https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/sfa_hisparse.py#L673-L721">打开 sfa_hisparse.py 的 Decode 分支</a>
+  </template>
+  <template id="mtp">
+    <h3>一次处理同一请求里的多条验证查询</h3>
+    <p>投机解码的一次验证可以包含多个查询 token。每条查询各有自己的 Top‑K。解析器先考虑这组查询共同需要哪些行，再挑选可淘汰的 Hot 位置。</p>
+    <div class="callout"><strong>为什么要联合处理</strong><p>如果两条查询都选中同一行，它们可以复用同一个 Hot 行。只对第一条查询做替换，可能误淘汰第二条还要读的数据。</p></div>
+    <a href="https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/hisparse.html#working-principle">查看 Ascend HiSparse 的工作原理</a>
+  </template>
+
+  <noscript><p class="frame">翻页演示需要 JavaScript。<a href="details.html#decode">打开技术明细</a></p></noscript>
+</body>
+</html>
