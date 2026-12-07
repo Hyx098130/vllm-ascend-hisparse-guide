@@ -84,7 +84,8 @@
       <p>以单层、单查询、128K 个可见位置、每步选约 2K 个位置为例。两侧都只把这 2K 行主 KV 交给注意力。关闭侧要让全部 128K 行常驻 HBM。开启侧可释放部分已有 Host 副本的旧行，显存节省量由驻留量、Hot 池大小及部署配置决定。</p>
       <div class="detail-note"><p><strong>两种拷贝的方向相反。</strong> Host → NPU 回填增加本步获取缺失 KV 的开销。NPU → Host 镜像给有效的新主 KV 留副本。一次 Decode 的 Host 回填量可以为零，同时产生写回。</p></div>
       <h3>P/D 分离</h3>
-      <p>在 Mooncake MemFabric 的已合入路径中，普通 Prefill 仍产生主 KV 和 Indexer KV。Decode 侧将主 KV 直接拉到自己的 Host Source，Indexer KV 进入每个 Rank 的 NPU。之后 Decode 仍按 Resident、Hot、Host 的顺序处理取数。该路径与同进程下从 Resident 镜像的初始化路径各有传输配置。</p>
+      <p>在 Mooncake V2 MemFabric 的 P/D 路径中，P 产生主 KV 和 Indexer KV。D 侧的主 KV 进入 Host Source，Indexer KV 进入 NPU。Bulk Pull 由 D 拉取，Layerwise Push 由 P 在每层就绪后发送。之后 Decode 仍按 Resident、Hot、Host 的顺序取数。</p>
+      <p><a href="compatibility.html?from=13#pd">查看 Pull、Push 与 RC / 主线的拓扑差异</a></p>
       <p class="detail-ref"><a href="https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/hisparse.html#working-principle">Ascend 工作原理</a> · <a href="https://docs.vllm.ai/en/latest/design/hisparse/#indexer-kv-offloading">Indexer KV 的独立生命周期</a> · <a href="https://github.com/vllm-project/vllm-ascend/pull/22109">Mooncake MemFabric P/D 实现</a></p>
     </section>
 
@@ -114,9 +115,10 @@
       <ul>
         <li>Ascend 当前指南面向 Model Runner V2 上受支持的稀疏 RoPE MLA/SFA 模型，要求 eager Host mirroring。SFA 的 Top‑K 应为 128 的倍数。</li>
         <li>A2/A3 需要 arch22 自定义算子，走 INT8 C8。950PR/950DT 需要支持 SIMT 的 CANN 9.2 工具链及目标算子，支持 BF16 或原生 E4M3FN C8。指南允许在 950PR/950DT 上分别选择 Main 与 Indexer KV 的 dtype。</li>
-        <li>单实例可按请求做 PCP 分片。指南的逐层 P/D 传输使用 eager Prefill，P、D 的 TP 相等且两侧 PP、PCP、DCP 均为 1。HiSparse 与 <code>additional_config.sparse_kv_offload_config.enabled</code> 互斥。</li>
+        <li>单实例可按请求做 PCP 分片。HiSparse 实例要求 PP 和 DCP 为 1。<code>v0.34.0rc1</code> 的逐层 Push 要求 P、D 等 TP，且两侧 PP、PCP、DCP 均为 1。此后的主线放宽了 P 侧拓扑握手。HiSparse 与 <code>additional_config.sparse_kv_offload_config.enabled</code> 同实例互斥。</li>
       </ul>
       <ul>
+        <li><a href="compatibility.html#versions">HiSparse 部署限制专题</a>覆盖量化、并行、图模式、P/D、功能冲突和容量。</li>
         <li><a href="https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/hisparse.html">vLLM Ascend 官方指南与启动示例</a></li>
         <li><a href="https://docs.vllm.ai/en/latest/design/hisparse/">vLLM 本地 KV 卸载设计</a></li>
         <li><a href="https://vllm.ai/blog/2026-09-08-glm53-part1-hybrid-sparse-offloading">vLLM 团队的 GLM‑5.3 Hybrid HiSparse 说明</a></li>

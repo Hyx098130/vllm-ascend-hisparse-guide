@@ -194,6 +194,10 @@ code { overflow-wrap: anywhere; }
 .explain-card { display: grid; gap: .45rem; align-content: start; }
 .tint { background: #eef7ff; border-color: #c5def3; }
 .explain-card p { text-wrap: pretty; }
+.deployment-spec { display: grid; gap: .2rem; margin: 0; }
+.deployment-spec > div { display: flex; flex-wrap: wrap; column-gap: .55rem; }
+.deployment-spec dt { color: var(--muted); min-width: 5.5rem; }
+.deployment-spec dd { margin: 0; color: var(--ink); font-weight: 650; }
 
 .sequence { list-style: none; margin: 0; padding: 0; counter-reset: decode; display: grid; gap: .55rem; }
 .sequence li {

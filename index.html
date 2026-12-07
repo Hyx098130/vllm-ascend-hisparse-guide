@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="逐步对比 GLM 在 vLLM-Ascend 中开启和关闭 HiSparse 时的 Decode，交互查看 KV 命中、回填、并发和延迟。">
+  <meta name="description" content="逐步对比 GLM 在 vLLM-Ascend 中开启和关闭 HiSparse 时的 Decode，并查询量化、并行、P/D 与缓存的部署限制。">
   <meta name="theme-color" content="#f5f8fb">
   <title>HiSparse｜vLLM-Ascend 技术讲解</title>
   <link rel="stylesheet" href="deck.css">
@@ -19,7 +19,8 @@
         <a href="#slide=3" data-stage="mechanism">核心机制</a>
         <a href="#slide=4" data-stage="decode">Decode 对照</a>
         <a href="#slide=7" data-stage="performance">性能</a>
-        <a href="#slide=10" data-stage="implementation">实现与部署</a>
+        <a href="#slide=10" data-stage="implementation">源码</a>
+        <a href="#slide=11" data-stage="compatibility">部署限制</a>
       </nav>
       <a class="top-source" href="details.html?from=1#sources" id="source-link">资料与源码</a>
     </div>
@@ -34,6 +35,7 @@
         <div class="actions">
           <a class="button primary" href="#slide=2">进入目录</a>
           <a class="button secondary" href="#slide=6">查看两步演示</a>
+          <a class="button secondary" href="#slide=11">查部署限制</a>
         </div>
       </div>
       <div class="hero-figure" aria-label="Top-K 选中的行由 NPU Resident、NPU Hot 或主机内存提供">
@@ -55,7 +57,8 @@
         <li><a href="#slide=3"><span>核心机制</span><strong>为什么同样只读 Top‑K，显存占用可以不同</strong><span aria-hidden="true">03</span></a></li>
         <li><a href="#slide=4"><span>Decode 对照</span><strong>从写入当前 token，到两次连续解码</strong><span aria-hidden="true">04–06</span></a></li>
         <li><a href="#slide=7"><span>性能</span><strong>容量怎么算，什么时候会回搬，实测表现如何</strong><span aria-hidden="true">07–09</span></a></li>
-        <li><a href="#slide=10"><span>实现与部署</span><strong>源码入口、投机解码与 Ascend 适配</strong><span aria-hidden="true">10</span></a></li>
+        <li><a href="#slide=10"><span>源码</span><strong>实现入口、投机解码与 Ascend 适配</strong><span aria-hidden="true">10</span></a></li>
+        <li><a href="#slide=11"><span>部署限制</span><strong>硬件与量化、并行与图模式、P/D、缓存和容量</strong><span aria-hidden="true">11–14</span></a></li>
       </ol>
     </section>
 
@@ -162,15 +165,66 @@
         <article class="explain-card"><h3>普通 SFA</h3><p>看当前主 KV 的写入、索引结果的选取或复用，以及 SFA 调用。</p><button class="text-button" type="button" data-dialog="source-off">打开源码卡片</button></article>
         <article class="explain-card"><h3>HiSparse Decode</h3><p>看 <code>cache.swap_in</code> 把逻辑 Top‑K 变成设备行，再进入注意力。</p><button class="text-button" type="button" data-dialog="source-on">打开源码卡片</button></article>
         <article class="explain-card"><h3>投机解码</h3><p>同一请求的多个验证查询联合解析，保护当前还会使用的 Hot 行。</p><button class="text-button" type="button" data-dialog="mtp">展开 MTP 详情</button></article>
-        <article class="explain-card"><h3>Ascend 适配</h3><p>查看 Model Runner V2、A2/A3 与 Ascend 950 的限制，以及可用指标。</p><a class="text-link" href="details.html?from=10#sources">查看部署与出处</a></article>
+        <article class="explain-card"><h3>Ascend 适配</h3><p>查看 Model Runner V2、A2/A3 与 Ascend 950 的限制，以及可用指标。</p><a class="text-link" href="details.html?from=10#sources">查看部署与出处</a><a class="text-link" href="#slide=11">继续查看部署限制</a></article>
       </div>
+    </section>
+
+    <section class="slide" aria-labelledby="deploy-hardware-title" data-stage="compatibility" data-label="硬件、模型与 KV 精度" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">部署限制 · 硬件与量化</p><h2 id="deploy-hardware-title">先按硬件选 Main KV 和 Indexer KV</h2><p>2026 年 12 月 7 日核对了 v0.34.0rc1 与 Ascend 主线。HiSparse 在 RC 中仍为实验特性。</p></div>
+        <div class="actions"><a class="button secondary" href="compatibility.html?from=11#quantization">量化与模型明细</a><a class="button secondary" href="compatibility.html?from=11#versions">版本与证据</a></div>
+      </div>
+      <div class="pair">
+        <article class="explain-card"><h3>A2 / A3 · arch22</h3><dl class="deployment-spec"><div><dt>Main KV</dt><dd>INT8 C8</dd></div><div><dt>Indexer KV</dt><dd>INT8 · FP16 scale</dd></div></dl><p>A3 有 GLM‑5.3 真机服务验证。A2 已验证编译和算子路由，对应 PR 的整模型运行证据仍待补齐。</p></article>
+        <article class="explain-card tint"><h3>950PR / 950DT · SIMT</h3><dl class="deployment-spec"><div><dt>Main KV</dt><dd>BF16 或原生 FP8 C8</dd></div><div><dt>Indexer KV</dt><dd>BF16 或 FP8 E4M3FN</dd></div></dl><p>分别指定两类 KV 精度。普通 GLM‑5.2 / 5.3 有整模型验证。</p></article>
+      </div>
+      <div class="callout"><strong>普通 GLM‑5.3 与 GLM‑5.3‑Flash 要分别查</strong><p>现有 C8 Main 路径校验 latent rank 512、RoPE 维度 64。Flash 是 NoPE、KPool 和混合 DSA/KDA，专用适配仍在 PR 阶段。</p></div>
+      <p class="slide-note">C4 Indexer、TurboQuant 有拒绝路径。权重量化跟 checkpoint 走，两类 KV 精度单独选。</p>
+    </section>
+
+    <section class="slide" aria-labelledby="deploy-runtime-title" data-stage="compatibility" data-label="并行、图模式与 MTP" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">部署限制 · 并行与执行</p><h2 id="deploy-runtime-title">实例拓扑和图模式有启动硬限制</h2><p>同实例 PCP、HiSparse Decode 和独立 P/D 的普通 Prefill 各有配置条件。</p></div>
+        <div class="actions"><a class="button secondary" href="compatibility.html?from=12#parallelism">并行矩阵</a><a class="button secondary" href="compatibility.html?from=12#runtime">图模式与投机解码</a></div>
+      </div>
+      <div class="resolver">
+        <article class="resolver-item"><span class="tag">已有实测组合</span><strong>TP、DP、EP、同实例 PCP</strong><p>PCP 的 Decode 按请求分片。<code>PCP &gt; 1</code> 时每 worker 有私有 Host 池。</p></article>
+        <article class="resolver-item missed"><span class="tag">启动会拒绝</span><strong>PP&gt;1、DCP&gt;1、纯 FULL</strong><p>适用于开启 HiSparse 的实例。还需要 MRV2、HMA 和完整输入长度预留。</p></article>
+        <article class="resolver-item"><span class="tag">图模式与 MTP</span><strong>Eager / FULL_DECODE_ONLY</strong><p>均有实测。<code>FULL_AND_PIECEWISE</code> 要确认实际生效模式，MTP 还要过 Hot 和片上 UB 校验。</p></article>
+      </div>
+      <div class="callout"><strong>A3 的 MTP5 / MTP7 要核对算子版本</strong><p>12 月 5 日合入的 arch22 UB 修复覆盖相应实测。固定 <code>v0.34.0rc1</code> 标签没有这项修复。</p></div>
+    </section>
+
+    <section class="slide" aria-labelledby="deploy-pd-title" data-stage="compatibility" data-label="P/D 分离与版本差异" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">部署限制 · P/D 分离</p><h2 id="deploy-pd-title">两条 P/D 路径，拓扑限制不同</h2><p>两侧使用 MooncakeConnectorV2 + MemFabric。D 端把 HiSparseConnector 放在 Mooncake 前面。</p></div>
+        <a class="button secondary" href="compatibility.html?from=13#pd">传输矩阵与配置示例</a>
+      </div>
+      <div class="pair">
+        <article class="explain-card"><h3>Bulk Pull</h3><p><code>use_layerwise=false</code>，D 拉取 KV。</p><p>RC 已移除等 TP 硬检查。仍检查 D 的 PCP 和 P 的 DCP 均为 1。整模型双机实测采用两侧 TP8。</p></article>
+        <article class="explain-card tint"><h3>Layerwise Push</h3><p><code>use_layerwise=true</code>，P 逐层发送。用 P eager 和 D-first proxy。</p><p>固定 RC 硬性要求等 TP，且两侧 PP / PCP / DCP 均为 1。主线后来放宽了 P 的拓扑握手，对应整模型验证仍待补齐。</p></article>
+      </div>
+      <div class="callout"><strong>D 端接收两个不同的目标</strong><p>Main KV 进入 Host Source，Indexer KV 进入 NPU。P 端逐层 AscendStore offload 加 D 端 HiSparse 已有 950 双机实测。</p></div>
+    </section>
+
+    <section class="slide" aria-labelledby="deploy-capacity-title" data-stage="compatibility" data-label="冲突、容量与监控" hidden>
+      <div class="slide-heading">
+        <div><p class="kicker">部署限制 · 缓存与容量</p><h2 id="deploy-capacity-title">分别检查 Connector、Hot 和 Host</h2><p>历史 Main KV 可以卸载，活跃 Indexer KV、Resident 尾页、Hot 和图工作区仍要占显存。</p></div>
+        <div class="actions"><a class="button secondary" href="compatibility.html?from=14#conflicts">功能冲突与缓存池</a><a class="button secondary" href="compatibility.html?from=14#capacity">容量公式与指标</a></div>
+      </div>
+      <div class="resolver">
+        <article class="resolver-item missed"><span class="tag">Connector</span><strong>旧 sparse offload 同实例互斥</strong><p>同实例 AscendStore 用单节点 MemCache 整块缓存，父子角色均为 <code>kv_both</code>。</p></article>
+        <article class="resolver-item"><span class="tag">Hot · NPU</span><strong>按 Decode 最大查询数算</strong><p>以 GLM 的 K=2048 为例，MTP3 每请求最少 8,192 行，Core 默认 10,240 行。</p></article>
+        <article class="resolver-item"><span class="tag">Host · 主机内存</span><strong>按实际分配拓扑预算</strong><p><code>TP4 × PCP2</code> 每 worker 4 GiB 时，单实例约 32 GiB Host 池。页碎片也会影响 pinned 内存申请。</p></article>
+      </div>
+      <div class="callout"><strong>把容量收益和单步回搬开销分开测</strong><p>同时查看 TPOT、持续并发、抢占、HiSparse miss 与 Host → NPU 字节数。miss 为零时，可能尚未跑到回填路径。</p></div>
     </section>
   </main>
 
   <footer class="deck-footer">
     <div class="frame footer-grid">
       <button class="page-button" id="previous" type="button"><span aria-hidden="true">‹</span> 上一页</button>
-      <div class="page-center"><div class="page-dots" id="page-dots" aria-label="跳转页码"></div><output id="page" aria-live="polite">1 / 10</output></div>
+      <div class="page-center"><div class="page-dots" id="page-dots" aria-label="跳转页码"></div><output id="page" aria-live="polite">1 / 14</output></div>
       <button class="page-button" id="next" type="button">下一页 <span aria-hidden="true">›</span></button>
     </div>
   </footer>
