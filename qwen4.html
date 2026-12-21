@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="从 Qwen4-35B-A3B 的公开配置追到 vLLM-Ascend 的 QSA HiSparse 入口，计算每个 TP rank 的主 KV 容量，区分代码可达、实机回填与性能证据。">
+  <title>Qwen4-35B-A3B 如何接入 HiSparse｜vLLM-Ascend</title>
+  <link rel="stylesheet" href="reader.css">
+</head>
+<body>
+<header>
+  <nav aria-label="Qwen4 专题导航">
+    <a class="back" id="back" href="index.html#slide=21">← 返回演示</a>
+    <a href="#architecture">模型结构</a>
+    <a href="#routing">加载路径</a>
+    <a href="#selection">选行</a>
+    <a href="#capacity">容量</a>
+    <a href="#evidence">证据</a>
+    <a href="#validation">验证</a>
+    <a href="changes.html">PR 索引</a>
+  </nav>
+</header>
+<main>
+  <p class="eyebrow">vLLM-Ascend　/　2026.12.21</p>
+  <h1>Qwen4-35B-A3B 如何接入 HiSparse</h1>
+  <p class="lead">这个模型的 40 层中，只有 10 层会查询随上下文增长的稀疏主 KV。配套 vLLM 会把公开配置转换成 Ascend 能识别的类型，因此可以追到与 Qwen3.8-Flash-Next 共用的 HiSparse 入口。要确认实际收益，还需在 35B 权重上看到真实的 Host 回填和同条件对照。</p>
+  <p class="source">本文只讨论 <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">Qwen4-35B-A3B</a> 的文本推理。代码基于 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/.github/vllm-main-verified.commit">Ascend 104809d1 与配套 Core 99330f37</a>。其他 Qwen4 型号需按各自的模型配置核对。</p>
+
+  <section id="architecture">
+    <h2>01　先找出会增长的 10 层</h2>
+    <p>从第一层开始，每四层构成一组。前三层用 Gated DeltaNet（GDN）更新卷积和循环状态。第四层用 Qwen Sparse Attention（QSA）从历史中选择位置，再读取这些位置的 K 和 V。35B 模型重复十组，最后一组是第 37 至 40 层。</p>
+    <div class="grid">
+      <article>
+        <h3>每组的前三层 · GDN</h3>
+        <p>在推理时，GDN 把历史信息累积进状态。继续生成要恢复正确的状态和检查点，不能靠 Top-K 选出几行来替代。</p>
+        <p><strong>共 30 层。</strong>这些层不计入后面的 QSA 主 KV 算例。</p>
+      </article>
+      <article>
+        <h3>每组的第四层 · QSA</h3>
+        <p>每个新位置都会留下供后续查询的 K 和 V。即使这一步没有选中，下一步仍可能需要。HiSparse 在 Host 保留历史，在设备上管理驻留页和回填行。</p>
+        <p><strong>共 10 层。</strong>每个 TP rank 的本地 KV 头数决定一行有多宽。</p>
+      </article>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">文本主干</th><th scope="col">Qwen4-35B-A3B</th><th scope="col">Qwen3.8-Flash-Next</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">权重配置类型</th><td><code>qwen4_moe</code></td><td><code>qwen4_exp</code></td></tr>
+          <tr><th scope="row">层数</th><td>40 层，30 GDN ＋ 10 QSA</td><td>48 层，36 GDN ＋ 12 QSA</td></tr>
+          <tr><th scope="row">QSA 头数</th><td>16 个 Q 头，2 个 KV 头</td><td>24 个 Q 头，2 个 KV 头</td></tr>
+          <tr><th scope="row">每头维度</th><td>256，含 64 维旋转位置编码</td><td>256，含 64 维旋转位置编码</td></tr>
+          <tr><th scope="row">Indexer</th><td>4 个查询头，1 个共享 Key 头，128 维</td><td>4 个查询头，1 个共享 Key 头，128 维</td></tr>
+          <tr><th scope="row">选取预算</th><td>512 个完整微块，每块 4 个 token</td><td>512 个完整微块，每块 4 个 token</td></tr>
+          <tr><th scope="row">配置位置上限</th><td>1,048,576</td><td>262,144</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>两者主 KV 的每头宽度相同。相同 TP 分片、长度和精度下，35B 的主 KV 大小是 Flash-Next 的 <strong>10/12，约少 16.7%</strong>。Q 头数影响注意力计算量，不能用它来计算持久保存的 KV 行宽。位置上限也不能直接用作某台机器能服务的最大长度。</p>
+    <p class="source">对照 <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json">35B 配置</a>、<a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/config.json">Flash-Next 配置</a> 及 <a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next">Flash-Next 模型卡</a>。配置中每第四层的 <code>full_attention</code> 对应这里的 QSA。</p>
+  </section>
+
+  <section id="routing">
+    <h2>02　为什么两种模型类型能进同一段代码</h2>
+    <p>只查看权重里的 <code>config.json</code>，会发现 35B 使用 <code>qwen4_moe</code>，而 Ascend 的判定函数只认 <code>qwen4_exp</code>。两处之间还有一步配置转换。</p>
+    <ol>
+      <li><strong>加载配置。</strong><a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/transformers_utils/config.py#L451-L462">Core 的配置加载器</a>将顶层类型归一化为 <code>qwen4_exp</code>，同时转换文本和视觉子配置。<a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/tests/models/qwen4_exp/test_config.py#L64-L86">配套单测</a>检查了运行时类型，并确认架构名仍为 <code>Qwen4MoeForConditionalGeneration</code>。</li>
+      <li><strong>选择模型实现。</strong><a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/__init__.py#L46-L57">Ascend 的模型注册表</a>把两个架构名指向相同的条件生成类。<a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/model.py#L107-L116">模型实现</a>接入 Ascend QSA。</li>
+      <li><strong>判断是否进入 HiSparse。</strong><a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/cache_config.py#L1064-L1069">is_qsa_hisparse_enabled</a> 检查运行时类型和 <code>hisparse_config</code>。随后还要通过 KV 精度、并行和缓存规划检查。</li>
+    </ol>
+    <div class="callout"><strong>可以复用的是实现。</strong>拿到一份新的 Qwen4 权重，先查实际加载后的类型、层数和索引预算。保留原始配置，避免为了进入某个分支而手工改写模型类型。</div>
+    <details>
+      <summary>在目标环境中核对原始配置和加载结果</summary>
+      <p>把 <code>MODEL_PATH</code> 指向本地模型目录。下面只读取配置，不加载模型权重，也不启动推理服务。</p>
+      <pre><code>python - &quot;${MODEL_PATH:?请先设置本地模型目录}&quot; &lt;&lt;'PY'
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from vllm.transformers_utils.config import get_config
+
+root = Path(sys.argv[1])
+raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
+cfg = get_config(str(root), trust_remote_code=False)
+text = cfg.text_config
+print("类型", raw["model_type"], "→", cfg.model_type)
+print("架构", cfg.architectures)
+print("层分布", Counter(text.layer_types))
+print("Q 头、KV 头、每头维度", text.num_attention_heads,
+      text.num_key_value_heads, text.head_dim)
+print("索引预算、压缩比", text.indexer_budget, text.indexer_compress_ratio)
+PY</code></pre>
+      <p>本页所用配置预期得到 <code>qwen4_moe → qwen4_exp</code>，层数为 30 与 10，头参数为 16、2、256，索引参数为 2048、4。若结果不同，先核对 Core、Transformers 和权重版本。通过此项只证明配置加载路径符合预期。</p>
+    </details>
+  </section>
+
+  <section id="selection">
+    <h2>03　用 4,099 个可见位置走一次 Decode</h2>
+    <p>假设当前 Query 可见的位置编号从 0 到 4,098。QSA 把前 4,096 个位置分成 1,024 个完整微块，末尾剩下 3 个位置。每个微块里有 4 个 token。这里的微块是 Indexer 的选择单位，与 KV 缓存管理器分配的页大小无关。</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">步骤</th><th scope="col">这一层发生了什么</th><th scope="col">检查点</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">选择微块</th><td>从完整微块中选出至多 512 个。假设其中一个编号为 17。</td><td>预算 2,048 ÷ 每组 4 个 token。</td></tr>
+          <tr><th scope="row">展开位置</th><td>微块 17 展开为 68、69、70、71。末尾的 4,096、4,097、4,098 单独保留。</td><td>单个 Query 最多选中 2,048 ＋ 3 行。无效位置保留掩码。</td></tr>
+          <tr><th scope="row">查缓存</th><td>Resolver 把逻辑位置转为设备物理行。Resident 和 Hot 命中可直接读，剩余行从 Host 回填。</td><td>即使选满 2,051 行，Host 回填也可能为零。</td></tr>
+          <tr><th scope="row">计算注意力</th><td>Decode 依据物理行抽取 K 和 V，交给融合推理注意力 FIA。Prefill 对暂存页重新映射后调用 GBSA。</td><td>观察两条路径时要分别看 Decode 和 Prefill。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>用 2,048、2,049、2,050、2,051、2,052 个可见位置做边界测试，可以依次覆盖完整对齐、1 至 3 个尾位置，以及新微块形成后重新竞争预算。校验时按实际可见 token 数计入聊天模板和特殊 token。</p>
+    <p class="source">参照 <a href="https://huggingface.co/blog/qwen4">Qwen4 的微块选择说明</a>、<a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/hisparse.py#L146-L199">逻辑行展开与 FIA</a> 和 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/hisparse.py#L202-L267">当前主线的分流实现</a>。</p>
+  </section>
+
+  <section id="capacity">
+    <h2>04　128K 请求有多少主 KV</h2>
+    <p>按 35B、BF16 主 KV、TP2、PP1 估算。两个 KV 头分到两个 TP rank，每个 rank 保存一个头。每个 token 在每个 QSA 层产生一份 K 和一份 V，每个元素占 2 字节。</p>
+    <div class="grid">
+      <article>
+        <h3>一个位置占 10 KiB</h3>
+        <p>单层单 rank 的一行是 1 个本地头 × 2 份 K/V × 256 维 × 2 字节，共 1,024 字节。</p>
+        <p>10 个 QSA 层合计 <strong>10 KiB / token / rank</strong>。若是 TP1，则一个 rank 持有两个头，按 20 KiB 计算。</p>
+      </article>
+      <article>
+        <h3>八条 128K 请求占 10 GiB</h3>
+        <p>131,072 × 10 KiB 等于每条 1.25 GiB。8 条等长、互不共享前缀的请求合计 <strong>10 GiB / rank</strong>。</p>
+        <p>若两个 TP rank 各自保留独立的完整主 KV 镜像，整个副本合计约 20 GiB。生成新 token 还会继续增长。</p>
+      </article>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">上下文长度</th><th scope="col">35B · TP1</th><th scope="col">35B · TP2</th><th scope="col">Flash-Next · TP2</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">16,384</th><td>320 MiB</td><td>160 MiB</td><td>192 MiB</td></tr>
+          <tr><th scope="row">131,072</th><td>2.5 GiB</td><td>1.25 GiB</td><td>1.5 GiB</td></tr>
+          <tr><th scope="row">262,144</th><td>5 GiB</td><td>2.5 GiB</td><td>3 GiB</td></tr>
+          <tr><th scope="row">1,048,576</th><td>20 GiB</td><td>10 GiB</td><td>超出本页所选原始配置的位置上限</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note"><strong>表中每格只计算一条请求在一个 rank 上的主 KV 有效数据。</strong>实际 Host 池还要计入对齐、保留页和输出长度。设备仍需容纳 Indexer、原始 Key 环形缓存、GDN 状态、Resident、Hot、可能的 MTP 缓存和运行时工作区。不能把表格数值直接当作释放的 HBM 或 <code>host_pool_gib</code> 配置。</p>
+    <p>换个角度看传输量。假设某一步只有一个 Query，每层各有 100 个不同的主 KV 行需要回填，10 层合计约 <strong>1,000 KiB / rank</strong>。这个数由实际未命中行数决定。上下文从 128K 增到 256K，完整历史翻倍，每步搬运量未必翻倍。</p>
+    <p class="source">行宽计算见 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/hisparse.py#L146-L158">QSA 缓存注册</a>。以上是按公开结构推算的有效载荷，未包含主机总线和协议开销。</p>
+  </section>
+
+  <section id="evidence">
+    <h2>05　哪些结果能用来判断 35B</h2>
+    <p>判断某一项是否得到实机验证，先看权重名、硬件、缓存精度和是否真的打开 HiSparse，再看实验改动了什么。下表给出几项容易混淆的证据。</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">来源</th><th scope="col">直接证据</th><th scope="col">还缺哪一步</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/docs/source/tutorials/models/Qwen4-35B-A3B.md#L1-L37">35B 部署教程</a></th><td>官方实验性教程给出普通混部和 PD 配置，包含 W4A8C8 权重。</td><td>普通 QSA 能用量化缓存，仍需另查 HiSparse 的缓存格式约束。</td></tr>
+          <tr><th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23980">#23980</a>、<a href="https://github.com/vllm-project/vllm-ascend/pull/23997">#23997</a>、<a href="https://github.com/vllm-project/vllm-ascend/pull/23998">#23998</a></th><td>主线已有 QSA 混部、Decode 优化以及 BF16 的 Mooncake Pull 和逐层 Push。实测记录针对 Flash-Next。</td><td>35B 的 Q 头数、层数和状态布局不同，需要单独验证正确性、回填及并发上限。</td></tr>
+          <tr><th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27040">#27040</a> · 草稿</th><td>A3 上有 35B BF16、TP4、MTP3 的元数据构造优化实验，代码保留 HiSparse 分支。</td><td>这组对比更改了元数据实现，未提供 35B 的 HiSparse 开关对照和真实回填数据。</td></tr>
+          <tr><th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25586">#25586</a> · 草稿</th><td>Flash-Next 的 C8 PD 适配覆盖 A3 INT8 和 A5 MXFP8 的布局。</td><td>公开的历史 A3 数据针对另一套权重。当前草稿和 35B 的量化组合都需单独核验。</td></tr>
+          <tr><th scope="row"><a href="https://github.com/vllm-project/vllm/pull/74707">Core #74707</a></th><td>Qwen4-35B-A3B 有 H200 和 B200 的 NVFP4 HiSparse 测试。</td><td>该结果属于 NVIDIA 后端，无法证明 Ascend 上的 C4、C8 或 BF16 性能。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="callout"><strong>截至本页快照，可确认的是 35B 能复用 QSA HiSparse 的代码入口。</strong>在核对的 Ascend PR 中，尚未找到该权重同时给出真实 Host 回填、正确性和开关性能对照的完整记录。部署结论应写明具体验证到哪一步。</p>
+  </section>
+
+  <section id="validation">
+    <h2>06　怎样在 35B 上验证到真实回填</h2>
+    <h3>先固定一个可比较的起点</h3>
+    <p>建议先做文本混部实验。选一份能使用 BF16 主 KV 的权重，固定 tokenizer、模板和输入 token ID，使用 Model Runner V2、TP2、PP1、PCP1、DCP1。先用 eager、关闭 MTP 与前缀复用，保持相同的设备 KV 预算。TP2 是便于观察每个 rank 一个 KV 头的示例，前提是模型和工作区能放下。</p>
+    <p>开启组使用 <code>HiSparseConnector</code>，为 Host 池留足空间，保持 <code>eager_host_mirror=true</code>。关闭组同时去掉 <code>hisparse_config</code> 和 <code>HiSparseConnector</code>，避免连接器自动启用特性。保留混合 KV 缓存管理器和完整输入长度预留。</p>
+    <p class="source">检查 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/qsa.py#L2097-L2112">QSA 精度和 PCP 条件</a>、<a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/config/vllm.py#L2223-L2263">Core 连接器、并行和图模式检查</a>、<a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/config/vllm.py#L2575-L2585">Host 容量检查</a> 及 <a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/config/vllm.py#L2680-L2689">混合 KV 管理器检查</a>。</p>
+    <h3>逐项收集可以复核的证据</h3>
+    <ol>
+      <li><strong>检查分支。</strong>确认加载后是 10 个 QSA 层、每个 TP rank 有一个本地 KV 头。检查 Host 池分配和 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/qsa.py#L2690-L2704">run_qsa_hisparse 的调用位置</a>，不要只依据服务启动成功来判断。</li>
+      <li><strong>先跑全驻留对照。</strong>用短提示和微块边界样本，对比首 token、固定长度输出和指定位置的检索答案。记录基线重复运行时的波动。遇到分叉，保存首个不同位置及候选 token 分数。</li>
+      <li><strong>制造可控的容量压力。</strong>保持权重和测试输入可复现，增加长提示并发，或在单独的回填实验中减少设备 KV 预算。先确认无抢占、无失败重算，再比较 Host 缺失行数和搬运量。报告任何预算变化。</li>
+      <li><strong>分别测延迟和容量。</strong>同并发比较首 token 时间、每 token 时间、P99 输出间隔和吞吐。随后在相同延迟目标下，分别寻找开启和关闭的最大可服务并发。两组数字分开报告。</li>
+      <li><strong>最后叠加功能。</strong>逐项增加 MTP3、<code>FULL_DECODE_ONLY</code> 和 PD。PD 时记录真实 READ 或逐层 ACK，检查压缩索引、原始 Key 环和 GDN 状态。投机推理同时记录接受长度，区分每步耗时与每个输出 token 的耗时。</li>
+    </ol>
+    <details open>
+      <summary>怎样读回填指标</summary>
+      <p>分别在稳定负载前后抓取相同引擎的计数器。下面使用本地默认服务端口。</p>
+      <pre><code>curl -fsS http://127.0.0.1:8000/metrics | grep -E '^vllm:hisparse_(cache_hits|cache_misses|host_to_device_bytes)_total'</code></pre>
+      <p>关注同一引擎上 <code>cache_misses</code> 与 <code>host_to_device_bytes</code> 的增量。配套 Core 通过缺失行数乘统计行宽估算回填字节，按周期异步采集。短请求结束时读数为零，可能是快照尚未上报。遇到这种情况应延长稳定观测窗口，并用算子跟踪交叉确认。</p>
+      <p class="note">这组计数器刻画 Hot 回填。它无法直接给出全部 Resident 命中、PD 跨机传输字节或主机总线的实际流量。</p>
+      <p class="source">参见 <a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/stats.py#L102-L128">指标定义</a>、<a href="https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py#L569-L597">异步统计实现</a> 和 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/distributed/kv_transfer/kv_p2p/hisparse_pd.py#L1043-L1061">QSA 传输状态检查</a>。</p>
+    </details>
+    <p>如果要进一步确认不同 PP 阶段应该交接哪些数据，继续阅读 <a href="qsa.html">Qwen3.8-Flash-Next 专题</a>。其中的拓扑和性能数据仅作为 35B 的实验设计参考。</p>
+  </section>
+</main>
+<script src="reader.js"></script>
+</body>
+</html>

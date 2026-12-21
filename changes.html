@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="按机制、部署路径、模型和目标分支筛选 HiSparse 相关 PR，核对 vLLM-Ascend 主线、发布分支与上游 Core 的差异。">
+  <title>HiSparse 的进展与边界｜PR 索引</title>
+  <link rel="stylesheet" href="reader.css">
+  <style>
+    #filters{display:grid;grid-template-columns:1.55fr 1fr 1fr auto;align-items:end;gap:12px}
+    #filters label{font-weight:600;color:var(--navy);font-size:14px}
+    #filters :is(select,input,button){display:block;width:100%;min-width:0;margin-top:4px;height:44px;padding:0 10px;border-radius:8px;border:1px solid #afc6d0;font:inherit;font-weight:400;font-size:16px;color:var(--navy);background:white}
+    #filters button{background:var(--teal);color:white;cursor:pointer;padding:0 20px;border-color:var(--teal)}
+    #filters button:hover{background:#00574f}
+    #summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 18px;margin-top:16px}
+    #total{font-weight:700;color:var(--teal)}
+    #prs time,#prs th:first-child a{white-space:nowrap}
+    #prs td:last-child,#prs th:first-child{width:8.7em}
+    #prs td:nth-child(3){width:10.8em}
+    #prs small{display:block;font-weight:400;overflow-wrap:anywhere}
+    #prs b{display:inline-block;font-size:13px;line-height:1.75;border-radius:5px;padding:0 7px;background:#ecf0f3;color:var(--muted)}
+    #prs [data-state=merged] b{color:var(--teal);background:var(--mint)}
+    #prs [data-state=open] b{color:var(--blue);background:var(--sky)}
+    #prs [data-state=draft] b{color:var(--gold);background:var(--sand)}
+    @media screen and (max-width:760px){
+      #filters{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+      #filters label:first-child{grid-column:1/-1}
+      #filters button{grid-column:1/-1;margin-top:4px}
+      #prs,#prs tbody{display:block;min-width:0}
+      #prs thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+      #prs tbody tr{display:grid;grid-template-columns:1fr auto;gap:6px 16px;padding:15px 16px;border-bottom:1px solid var(--line)}
+      #prs tbody tr:last-child{border-bottom:none}
+      #prs tbody :is(th,td){width:auto;min-width:0;padding:0;border:0}
+      #prs td:nth-child(2){grid-row:2;grid-column:1/-1;font-size:15px}
+      #prs td:nth-child(3){text-align:right}
+      #prs td:last-child{color:var(--muted);font-size:13px}
+      #prs td:last-child:before{content:"更新于 "}
+      #prs [data-state=merged] td:last-child:before{content:"合入于 "}
+    }
+    @media screen and (max-width:445px){
+      #filters{grid-template-columns:minmax(0,1fr)}
+    }
+    @media print{#filters{display:none}}
+  </style>
+</head>
+<body>
+<header>
+  <nav aria-label="PR 索引导航">
+    <a class="back" id="back" href="index.html#slide=24">← 返回演示</a>
+    <a href="#index">筛选 PR</a>
+    <a href="details.html">原理与源码</a>
+    <a href="compatibility.html">部署限制</a>
+    <a href="qsa.html">Qwen3.8</a>
+    <a href="qwen4.html">Qwen4</a>
+  </nav>
+</header>
+<main>
+  <p class="eyebrow">vLLM-Ascend　/　2026.12.21</p>
+  <h1>HiSparse 的哪些改动已合入？</h1>
+  <p class="lead">从查表和回填开始，沿着内存分配、PD 传输、前缀池化读到 Qwen。点击编号可核对 PR 原文、测试条件与代码差异。</p>
+
+  <section id="index">
+    <h2>精选 PR 索引</h2>
+    <form id="filters" role="search" hidden>
+      <label>关键词
+        <input type="search" id="query" placeholder="编号、标题或说明，如 A3 MTP" autocomplete="off">
+      </label>
+      <label>方向
+        <select id="topic">
+          <option value="">全部方向</option>
+          <option value="general">通用机制与部署</option>
+          <option value="resolver">查找与回填</option>
+          <option value="memory">内存与回收</option>
+          <option value="pd">PD 分离</option>
+          <option value="pool">前缀池化</option>
+          <option value="release">版本回移</option>
+          <option value="qwen">全部 Qwen</option>
+          <option value="qwen38">Qwen3.8</option>
+          <option value="qwen4">Qwen4</option>
+        </select>
+      </label>
+      <label>状态与分支
+        <select id="status">
+          <option value="">全部状态</option>
+          <option value="main">Ascend 主线已合入</option>
+          <option value="active">进行中（含草稿）</option>
+          <option value="open">进行中（非草稿）</option>
+          <option value="draft">草稿</option>
+          <option value="closed">关闭未合入</option>
+          <option value="release">发布分支已合入</option>
+          <option value="core">上游 Core</option>
+        </select>
+      </label>
+      <button type="reset">重置</button>
+    </form>
+    <div id="summary">
+      <output id="total" aria-live="polite">共 68 条</output>
+      <small>按北京时间记录，已合入的显示合入日，其余显示最近更新日。</small>
+    </div>
+    <p class="source">默认来自 vLLM-Ascend，标有 Core 的来自上游 vLLM。分支为合入目标。Qwen4 条目也收录基础适配与对照测试，判断 HiSparse 支持范围请看<a href="qwen4.html#evidence">实机证据</a>。</p>
+    <p class="note" id="empty" hidden>没有符合条件的 PR。可以减少关键词或重置筛选。</p>
+    <div class="table-wrap" id="results">
+      <table id="prs" aria-label="HiSparse 相关 PR 与验证范围">
+        <thead>
+          <tr><th scope="col">PR · 方向</th><th scope="col">改动与适用范围</th><th scope="col">状态 · 目标分支</th><th scope="col">日期</th></tr>
+        </thead>
+        <tbody>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/20926" title="[Feature][HiSparse] Add Ascend backend foundation">#20926</a><small>查找与回填</small></th>
+            <td>搭起 Ascend 后端，让 NPU 核对 Resident、Hot 命中，合并多步预测的缺失行，再从 Host 补齐。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-15">2026-11-15</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/22062" title="[Feature] Add HiSparse KV Offloading Support for Ascend A2/A3 ">#22062</a><small>查找与回填</small></th>
+            <td>把 KV 卸载扩展到 A2/A3，增加 arch22 查表算子和原生 INT8 KV 路径。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-19">2026-11-19</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/21892" title="[Feature] Support HiSparse with PCP decode request sharding">#21892</a><small>查找与回填</small></th>
+            <td>在 Ascend 950 上按请求切分 PCP Decode，并把各 rank 收集的行写入 Resident 和 Host。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-20">2026-11-20</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/22716" title="[Bugfix][HiSparse] Use 16-row sub-page PA_BSND and unified staged prefill with PCP padding">#22716</a><small>查找与回填</small></th>
+            <td>用 16 行子页对齐处理 PCP 填充，统一 BF16 与 C8 的 Prefill 暂存布局。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-02">2026-12-02</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24784" title="[Performance][HiSparse] Reuse the Prefill gather kernel across staging sizes">#24784</a><small>查找与回填</small></th>
+            <td>让不同暂存区大小复用 Prefill 的 gather 内核，减少重复编译。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-09">2026-12-09</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/22666" title="[Performance] Vectorise the A3 HiSparse resolver union and merge the emit pass">#22666</a><small>查找与回填</small></th>
+            <td>在 A3 上向量化合并多个查询的 Top-K 结果，减少重复扫描。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-02">2026-12-02</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24657" title="[BugFix][Performance][HiSparse] Fit MTP5/MTP7 residency resolution in A3 UB and optimize cold path">#24657</a><small>查找与回填</small></th>
+            <td>缩小槽位编号并分段读取 Hot 标签，让 A3 的 MTP5、MTP7 查表能装进片上缓冲区。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-05">2026-12-05</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25101" title="[Performance][BugFix][HiSparse] Accelerate A3 residency resolution with cooperative waves and enable private-Host PD mirror overlap">#25101</a><small>查找与回填</small></th>
+            <td>在 A3 上让多核协作查表，并让私有 Host 的 PD 镜像写入与草稿计算重叠。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-10">2026-12-10</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23971" title="[Feature][HiSparse] Add packed C8 attention overlap on Ascend 950">#23971</a><small>查找与回填</small></th>
+            <td>给 A5 增加 packed C8 注意力算子，命中读设备，未命中直接读映射的 Host，需配合 #23973。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23973" title="[Feature][HiSparse][A5] Overlap packed C8 decode refill with attention and prefetch follower KV">#23973</a><small>查找与回填</small></th>
+            <td>在 A5 引擎接入 packed C8 算子，符合条件时索引组首层边做注意力边回填，后续层提前搬 KV。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-20">2026-12-20</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26024" title="[Feature][HiSparse] Overlap INT8 C8 host KV refill with sparse attention on Ascend A3">#26024</a><small>查找与回填</small></th>
+            <td>在 A3 上探索 INT8 C8 回填与稀疏注意力重叠，须单独验证，不能沿用 A5 结论。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26443" title="[Feature][HiSparse] Add reuse-prioritized Hot KV eviction on Ascend A2/A3">#26443</a><small>查找与回填</small></th>
+            <td>为 A2/A3 增加可选的 RPLRU 淘汰策略，尽量保留最近多次命中的 Hot 行，默认仍用 LRU。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-21">2026-12-21</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25353" title="[Feature][HiSparse] Add a global Hot KV pool on Ascend">#25353</a><small>查找与回填</small></th>
+            <td>尝试让同一张卡的请求共享 Hot 空间，复用同层相同来源的行，还需配套 Core 改动。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-15">2026-12-15</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26582" title="[BugFix][HiSparse] Reuse A3 resolver workspace across graph and eager decode">#26582</a><small>查找与回填</small></th>
+            <td>在 A3 上为图模式与 eager 复用查表工作区，减少多条复制流临时分配空间。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25555" title="[Performance][BugFix][HiSparse] Dynamic UB/windowing and hardcode cleanup for A3 residency resolver">#25555</a><small>查找与回填</small></th>
+            <td>在 A2/A3 上按可用片上内存划分工作区，用分窗处理较长的页表。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-20">2026-12-20</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27031" title="[Performance][HiSparse] Vectorise the A3 resident fast-path prep loop">#27031</a><small>查找与回填</small></th>
+            <td>向量化 A3 全部命中 Resident 时的准备工作，减少查表前的串行操作。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27000" title="[Performance][HiSparse] Optimize KV cache management for decode on Ascend 950">#27000</a><small>查找与回填</small></th>
+            <td>针对 Ascend 950 上有序 Top-K 的访问规律，用多核协作和位图加快命中判断。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27003" title="[Performance][HiSparse] Generalize A5 residency resolver specialization for 14336 hot slots and non-pow2 hash tables">#27003</a><small>查找与回填</small></th>
+            <td>在 A5 为 14,336 个 Hot 槽及非二次幂哈希表扩展专用查表路径。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-20">2026-12-20</time></td>
+          </tr>
+          <tr data-topic="resolver" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25943" title="[Feature][HiSparse] Fused LIM / Copy-SFA native path for offloaded sparse-attention decode">#25943</a><small>查找与回填</small></th>
+            <td>尝试用 LIM 与 Copy-SFA 两个算子完成选行、命中判断、缺失搬入和注意力计算。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24530" title="[Doc] Document concurrent HiSparse Host pool initialization failures">#24530</a><small>内存与回收</small></th>
+            <td>记录多个 MemFabric Host 池同时初始化失败的条件，即使总空闲内存足够也可能分配失败。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-04">2026-12-04</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26786" title="[BugFix][HiSparse] Request host shared memory for MemFabric pools">#26786</a><small>内存与回收</small></th>
+            <td>显式请求 MemFabric 的 Host 共享内存，统一不同 rank 和映射分配的标志。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25817" title="[Performance][HiSparse] Share batched recycled block invalidation across A3 and A5">#25817</a><small>内存与回收</small></th>
+            <td>在 A3、A5 上批量失效回收块对应的 Hot 记录，避免旧映射随块号重用。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-14">2026-12-14</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26686" title="[BugFix][HiSparse] Fix recycled block launches with tuple-aware Triton Ascend">#26686</a><small>内存与回收</small></th>
+            <td>修复 Triton 启动参数兼容问题，让预热和 Decode 使用一致的回收块编号格式。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-17">2026-12-17</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="merged" data-branch="main" data-repo="core">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm/pull/71267" title="[Bugfix][HiSparse] Keep residency scatter inputs contiguous">Core #71267</a><small>内存与回收</small></th>
+            <td>修复 Core 批量更新驻留页时索引不连续的问题，避免多页同时更新时报错。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-04">2026-12-04</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26612" title="[HiSparse] Support per-rank MemFabric host pools with static huge pages (main)">#26612</a><small>内存与回收</small></th>
+            <td>为 main 设计按 TP rank 分配的 MemFabric 静态大页池，区分各 rank 的 Host 存储。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26615" title="[Feature][HiSparse] Support Decode Mooncake Host allocation for Hisparse ">#26615</a><small>内存与回收</small></th>
+            <td>用 Mooncake 共享段分配 Host，给 CPU 与 NPU 提供同一块内存的地址视图，跨机传输另看 #26653。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27233" title="[Feature][HiSparse] Use mapped AIV addresses for DP-shared host KV">#27233</a><small>内存与回收</small></th>
+            <td>给 DP 共享的 Host KV 提供 AIV 可用的映射地址，启用还需上游 vLLM #75833。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-21">2026-12-21</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24128" title="[Performance][HiSparse] Share offloaded indexer across TP ranks">#24128</a><small>内存与回收</small></th>
+            <td>在 TP rank 间共享额外卸载的 Indexer 副本，减少重复的 Host 占用。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="merged" data-branch="main" data-repo="core">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm/pull/68771" title="[HiSparse] Add hisparse_config.auto_total_host_mem_gib to configure HiSparse with indexer offloading">Core #68771</a><small>内存与回收</small></th>
+            <td>在 Core 引入 auto_total_host_mem_gib，让主 KV 和 Indexer 的卸载共用一份 Host 总预算。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-14">2026-12-14</time></td>
+          </tr>
+          <tr data-topic="memory" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27002" title="[Feature][HiSparse] Adapt hisparse_config.auto_total_host_mem_gib connector validation and ordering">#27002</a><small>内存与回收</small></th>
+            <td>对接 Core #68771 的自动预算，处理 Ascend 连接器的组合校验和初始化顺序。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-20">2026-12-20</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/22109" title="[Feature][HiSparse] Mooncake MemFabric Pull into shared Offload Host">#22109</a><small>PD 分离</small></th>
+            <td>让 D 端通过 MemFabric Pull 直接把主 KV 拉到 Host，把 Indexer 拉到 NPU。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-27">2026-11-27</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="core">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm/pull/65888" title="[HiSparse] Alternative to #55398: promote P/D imports into GPU pages without NIXL changes">Core #65888</a><small>PD 分离</small></th>
+            <td>让 Core 在 PD 导入后根据设备余量恢复更多前缀页，v0.34.0 的回移见 #26034。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-10">2026-11-10</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23704" title="[Feature][HiSparse] Support unequal P/D tensor parallel sizes">#23704</a><small>PD 分离</small></th>
+            <td>为通用 SFA Pull 放开两端 TP 相等的要求，Qwen QSA 的异 TP 另见 #27370。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-30">2026-11-30</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23751" title="[Performance][HiSparse] Coalesce contiguous MLA Host KV reads">#23751</a><small>PD 分离</small></th>
+            <td>在源端和目的端地址都连续时，合并 MLA 主 KV 的多次远端读取。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-04">2026-12-04</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24103" title="[Feature][HiSparse] Prefill node DCP + Decode node HiSparse (Mooncake V2 MemFabric Pull)">#24103</a><small>PD 分离</small></th>
+            <td>在 MemFabric Pull 下允许 P 端启用 DCP，D 端仍要求 PCP 和 DCP 为 1。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-12">2026-12-12</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23495" title="[Feature][HiSparse] Support Mooncake V2 layerwise Push from offloaded Prefill to HiSparse Decode">#23495</a><small>PD 分离</small></th>
+            <td>在 P 端逐层卸载时，把已恢复的前缀与新算的 KV 一并逐层 Push 到 HiSparse D 端。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-02">2026-12-02</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24697" title="[BugFix][HiSparse] Allow pipeline prefill in layerwise KV push">#24697</a><small>PD 分离</small></th>
+            <td>允许 P 端多个 PP 阶段分别 Push 各自的层，D 端仍要求 PP 为 1。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-05">2026-12-05</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26049" title="[Performance][HiSparse] Restore imported KV pages asynchronously for Mooncake Push and Pull">#26049</a><small>PD 分离</small></th>
+            <td>为 Mooncake Push 和 Pull 异步恢复导入页，减少新请求对在跑请求的阻塞。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-15">2026-12-15</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26137" title="[Refactor][Test][HiSparse] Refactor HiSparse PD, add more unittest cases.">#26137</a><small>PD 分离</small></th>
+            <td>重构 PD 传输代码，补充不同 MLA、Indexer 布局和首尾不满整页时的测试。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26653" title="[Feature][HiSparse] Support Mooncake based Hisparse PD transfer via RoCE ">#26653</a><small>PD 分离</small></th>
+            <td>在 #26615 的 Host 分配基础上接入 Mooncake RoCE 逐层传输，两部分有独立依赖。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="pd" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26131" title="[Feature][HiSparse][A5] Support pure-DP PD disaggregation follower URMA prefetch via SHARED+AICPU">#26131</a><small>PD 分离</small></th>
+            <td>在 A5 纯 DP Decode 下探索用 URMA 预取后续层的 KV，减少临时等待。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-20">2026-12-20</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/21924" title="[Feature][HiSparse] Enable bulk AscendStore pooling in colocated serving">#21924</a><small>前缀池化</small></th>
+            <td>为混部接入 AscendStore，按整块保存与恢复可复用的前缀。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-26">2026-11-26</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23422" title="[Feature][HiSparse] Stack AscendStore KV pooling with PCP">#23422</a><small>前缀池化</small></th>
+            <td>让混部的 AscendStore 池化与 PCP 协作，Qwen 的额外状态另见 #24058。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-11-30">2026-11-30</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24299" title="[Feature][HiSparse] Register Host and Indexer buffers directly with Mooncake MemFabric">#24299</a><small>前缀池化</small></th>
+            <td>为 Host 主 KV 和 NPU Indexer 增加 MemFabric 直连验证，常规服务仍保留原有准入检查。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-08">2026-12-08</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24068" title="[Feature][HiSparse] Reuse Host and Device buffers directly with Mooncake Store over HIXL">#24068</a><small>前缀池化</small></th>
+            <td>在 Ascend 950 上尝试用 HIXL 的 ub_ctp 直接复用 Host 与设备缓冲区。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-21">2026-12-21</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25193" title="[BugFix][HiSparse] Preserve passive MemCache capacity for Decode">#25193</a><small>前缀池化</small></th>
+            <td>允许 D 端只给 MemCache 贡献内存容量，保持查找和保存关闭。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-09">2026-12-09</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26770" title="[Feature][HiSparse] Prepare multi-node colocated TP for AscendStore over Mooncake MemFabric">#26770</a><small>前缀池化</small></th>
+            <td>先检查跨机 TP 混部的拓扑与注册对齐，仍保留 Mooncake PUT 超时保护。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="pool" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26771" title="[Feature][HiSparse] Prepare Decode KV writeback alongside MemFabric Pull">#26771</a><small>前缀池化</small></th>
+            <td>准备让 D 端写回完成的块供后续 P 端使用，本稿只接入连接器选择、准入与退出。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="release" data-state="merged" data-branch="releases/v0.34.0" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24708" title="[v0.34][Performance][HiSparse] Coalesce contiguous MLA Host KV reads">#24708</a><small>版本回移</small></th>
+            <td>回移 #23751，为 v0.34.0 合并连续的 MLA Host KV 读取。</td>
+            <td><b>已合入</b><small>releases/v0.34.0</small></td>
+            <td><time datetime="2026-12-05">2026-12-05</time></td>
+          </tr>
+          <tr data-topic="release" data-state="merged" data-branch="releases/v0.34.0" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26034" title="[Performance][v0.34.0][HiSparse] Backport automatic batched prefix restoration for cold imports">#26034</a><small>版本回移</small></th>
+            <td>回移 Core #65888，在冷导入后按空间批量恢复前缀页。</td>
+            <td><b>已合入</b><small>releases/v0.34.0</small></td>
+            <td><time datetime="2026-12-14">2026-12-14</time></td>
+          </tr>
+          <tr data-topic="release" data-state="merged" data-branch="releases/v0.34.0" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26123" title="[Performance][HiSparse][v0.34.0] Restore imported KV pages asynchronously for Mooncake Push and Pull">#26123</a><small>版本回移</small></th>
+            <td>回移 #26049，允许 v0.34.0 的 Mooncake Push 和 Pull 异步恢复导入页。</td>
+            <td><b>已合入</b><small>releases/v0.34.0</small></td>
+            <td><time datetime="2026-12-15">2026-12-15</time></td>
+          </tr>
+          <tr data-topic="release" data-state="merged" data-branch="releases/v0.34.0" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26591" title="[BugFix][v0.34.0][HiSparse] Support tuple and flat block IDs during warmup and decode">#26591</a><small>版本回移</small></th>
+            <td>兼容 Triton 启动时的元组和展开块号格式，main 上对应 #26686。</td>
+            <td><b>已合入</b><small>releases/v0.34.0</small></td>
+            <td><time datetime="2026-12-16">2026-12-16</time></td>
+          </tr>
+          <tr data-topic="release" data-state="open" data-branch="releases/v0.34.0" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26583" title="[BugFix][HiSparse][v0.34.0] Avoid per-stream resolver counter temporaries on A3">#26583</a><small>版本回移</small></th>
+            <td>为 v0.34.0 的 A3 减少各条复制流独立分配的临时计数器。</td>
+            <td><b>进行中</b><small>releases/v0.34.0</small></td>
+            <td><time datetime="2026-12-17">2026-12-17</time></td>
+          </tr>
+          <tr data-topic="release" data-state="open" data-branch="releases/v0.34.0" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26611" title="[HiSparse] Support per-rank MemFabric host pools with static huge pages (releases/v0.34.0)">#26611</a><small>版本回移</small></th>
+            <td>在 v0.34.0 尝试为各个 rank 分配独立的 MemFabric 静态大页池。</td>
+            <td><b>进行中</b><small>releases/v0.34.0</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23980" title="[Feature] Support colocated HiSparse for Qwen3.8-Flash-Next">#23980</a><small>Qwen3.8</small></th>
+            <td>接入 A3、A5 的 Qwen3.8-Flash-Next 混部 BF16 KV 基线，PCP 为 1，覆盖 MTP3。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-08">2026-12-08</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23997" title="[Performance] Reduce Qwen HiSparse decode overhead">#23997</a><small>Qwen3.8</small></th>
+            <td>让 BF16 的 eager、图模式和 MTP 校验共用查表与 FIA，复用 Indexer 元数据。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23998" title="[Feature][HiSparse] Support Mooncake Pull and layerwise Push for Qwen3.8-Flash-Next on A5 (950DT)">#23998</a><small>Qwen3.8</small></th>
+            <td>接通 A5 同 TP 的 BF16 MemFabric Pull 与逐层 Push，同传 Indexer、原始 K 环和 GDN 状态，Push 要求每个 rank 仅一个 KV 头。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27103" title="[BugFix][HiSparse] Support multi-head TP1 PD transfers">#27103</a><small>Qwen3.8</small></th>
+            <td>修正 TP1 单 rank 多个 KV 头时的物理布局，PR 报告 A3 上 Pull 和 Push 的语义检查。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="open" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27104" title="[Feature][HiSparse] Enable decode pipeline parallelism">#27104</a><small>Qwen3.8</small></th>
+            <td>在 #27103 基础上让 D 端支持 PP，按各阶段共同可用容量调度，包含 A3 的 D 端 PP2 验证。</td>
+            <td><b>进行中</b><small>main</small></td>
+            <td><time datetime="2026-12-19">2026-12-19</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27370" title="[Feature][HiSparse] Support unequal Prefill and Decode TP for Qwen3.8-Flash-Next Pull">#27370</a><small>Qwen3.8</small></th>
+            <td>探索 A5 上 TP1、TP2、TP4 间的异 TP Pull，测试关闭 MTP，当前版本仍待完整复测，逐层 Push 未变。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-21">2026-12-21</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/24058" title="[Feature][HiSparse] Support PCP and AscendStore for Qwen3.8-Flash-Next">#24058</a><small>Qwen3.8</small></th>
+            <td>混部叠加 PCP、AscendStore 或两者，A5 的 PCP2 结果出自旧版，当前稿尚未复测。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-21">2026-12-21</time></td>
+          </tr>
+          <tr data-topic="qwen38" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/25586" title="[Feature][HiSparse] Support Qwen3.8-Flash-Next C8 on disaggregated Decode">#25586</a><small>Qwen3.8</small></th>
+            <td>为 PD Pull 接入 QSA C8，A3 使用 INT8，A5 使用 MXFP8，当前稿的整套组合仍待复测。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-15">2026-12-15</time></td>
+          </tr>
+          <tr data-topic="qwen4" data-state="merged" data-branch="main" data-repo="core">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm/pull/71659" title="[Model] Add Qwen4 MoE">Core #71659</a><small>Qwen4</small></th>
+            <td>上游 Core 加入 Qwen4 MoE 模型，需再核对 Ascend 加载路径和 HiSparse 开关。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-05">2026-12-05</time></td>
+          </tr>
+          <tr data-topic="qwen4" data-state="merged" data-branch="main" data-repo="core">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm/pull/74707" title="[HiSparse][Qwen4Exp] Support HiSparse with the NVFP4 QSA KV cache">Core #74707</a><small>Qwen4</small></th>
+            <td>上游 Core 给 Qwen4 的 NVFP4 QSA KV 接入 HiSparse，H200、B200 结果不能证明 Ascend 支持 C4。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-16">2026-12-16</time></td>
+          </tr>
+          <tr data-topic="qwen4" data-state="merged" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/23876" title="[CI] Add recipe-based nightly pipeline and A5 Qwen4 PD coverage">#23876</a><small>Qwen4</small></th>
+            <td>增加 A5 的 Qwen4 单机 PD 夜间测试，缺少启用 HiSparse 并触发回填的证据。</td>
+            <td><b>已合入</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+          <tr data-topic="qwen4" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/27040" title="[Performance][Qwen4Exp] Build QSA, GBSA and PLE step metadata on Ascend">#27040</a><small>Qwen4</small></th>
+            <td>优化 35B 的 QSA、GBSA 与 PLE 元数据，未提供 HiSparse 命中与回填记录。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-20">2026-12-20</time></td>
+          </tr>
+          <tr data-topic="qwen4" data-state="draft" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26461" title="[Feature][Qwen4] Allow RecoverSSM with MemCache prefill pooling and Mooncake P/D transfer">#26461</a><small>Qwen4</small></th>
+            <td>为 Qwen4-35B-A3B 等模型放开特定 Mooncake 与 MemCache 组合下的 RecoverSSM，未覆盖 HiSparse 组合。</td>
+            <td><b>草稿</b><small>main</small></td>
+            <td><time datetime="2026-12-16">2026-12-16</time></td>
+          </tr>
+          <tr data-topic="qwen4" data-state="closed" data-branch="main" data-repo="ascend">
+            <th scope="row"><a href="https://github.com/vllm-project/vllm-ascend/pull/26823" title="[Feature][Qwen4] Align BF16 prefill and decode across batch schedules for Qwen4-35B-A3B">#26823</a><small>Qwen4</small></th>
+            <td>研究 35B 的 BF16 批次一致性，明确排除 HiSparse，已关闭且未合入。</td>
+            <td><b>关闭未合入</b><small>main</small></td>
+            <td><time datetime="2026-12-18">2026-12-18</time></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="source">状态截至 2026 年 12 月 21 日。后续进展可查
+      <a href="https://github.com/vllm-project/vllm-ascend/pulls?q=is%3Apr+HiSparse+sort%3Aupdated-desc">vLLM-Ascend</a>
+      和 <a href="https://github.com/vllm-project/vllm/pulls?q=is%3Apr+HiSparse+sort%3Aupdated-desc">vLLM Core</a> 的 PR 列表。
+    </p>
+  </section>
+</main>
+<script src="reader.js"></script>
+<script src="changes.js"></script>
+</body>
+</html>

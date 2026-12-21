@@ -1,13 +1,25 @@
 # HiSparse｜vLLM-Ascend 技术讲解
 
-[打开翻页演示](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=1)
+[打开 24 页交互演示](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=1) · [学习路线](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=2) · [PR 索引](https://hyx098130.github.io/vllm-ascend-hisparse-guide/changes.html)
 
-[查看部署限制专题](https://hyx098130.github.io/vllm-ascend-hisparse-guide/compatibility.html)
+解码时，稀疏注意力已经选出了要读的历史位置。HiSparse 负责找到这些位置的主 KV，让设备优先复用已有数据，再从主机搬回缺失的行。材料先用一个与模型无关的例子讲清这个过程，再分别看两款 Qwen 的接入和验证。
 
-用同一 GLM 稀疏注意力层的 Decode 解释主 KV 分层。演示提供开启、关闭路径对照、连续两步的回填示意、回搬行数交互、Ascend PR 报告的实验数据，以及可回到原页的技术明细。
+| 从这里开始 | 可以自己动手验证的问题 | 延伸阅读 |
+| --- | --- | --- |
+| [03–06 · 缓存机制](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=3) | 对比开关两侧的 Decode。连续走三步，观察 Resident 命中、Hot 复用和淘汰。 | [原理与源码](https://hyx098130.github.io/vllm-ascend-hisparse-guide/details.html) |
+| [07–10 · 性能](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=7) | 拖动命中行数，计算回填字节。切换并发，看吞吐与单请求延迟如何变化。 | [如何解读实验](https://hyx098130.github.io/vllm-ascend-hisparse-guide/details.html#evidence) |
+| [11–15 · 部署](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=11) | 对比 Pull 和逐层 Push，检查量化、并行、前缀复用、池化和运行限制。 | [部署限制与配置](https://hyx098130.github.io/vllm-ascend-hisparse-guide/compatibility.html) |
+| [16–20 · Qwen3.8-Flash-Next](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=16) | 选择模型层，展开 QSA 分组。区分通用 PP 支持和 A3 上 P 端 PP4 的分支验证。 | [Qwen3.8 专题](https://hyx098130.github.io/vllm-ascend-hisparse-guide/qsa.html) |
+| [21–24 · Qwen4-35B-A3B](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=21) | 追踪模型注册，比较两款模型的主 KV 容量，查看需要单独验证的项目。 | [Qwen4 专题](https://hyx098130.github.io/vllm-ascend-hisparse-guide/qwen4.html) |
 
-主展示为 `index.html`，技术明细为 `details.html`。站点使用静态 HTML、CSS 和 JavaScript，使用桌面方向键或页面按钮翻页。交互数字为教学示意，实测另附原始来源。
+## 代码基线与证据
 
-`compatibility.html` 记录 2026 年 12 月 7 日核对的部署边界，区分 v0.34.0rc1 与当日主线，并给出量化、并行、P/D、功能冲突、容量和监控的源码依据。
+2026 年 12 月 21 日核对 [vLLM-Ascend 104809d1](https://github.com/vllm-project/vllm-ascend/tree/104809d1f1d11e894edcf38ae4da2403720dc03d) 与[配套的 vLLM 99330f37](https://github.com/vllm-project/vllm/tree/99330f377dc502ffdfeec5a9912aa884f61cf871)。[索引](https://hyx098130.github.io/vllm-ascend-hisparse-guide/changes.html) 收录 68 个相关 PR，支持按关键词、方向及合入状态筛选。状态为核对时的快照，后续进展请查看原 PR。
 
-技术资料见演示中的「资料与源码」。展示组织参考 [CP‑Viz 技术讲解](https://pisceskkk.github.io/CP-Viz/va-onboarding/#slide=1)。
+交互算例用于解释机制。性能和精度数据来自上游 PR 的测试记录，阅读时请同时核对硬件、代码版本和并行配置。容量计算器只计主 KV 有效载荷。模型共用实现时，仍需分别验证正确性、回填路径和性能。
+
+## 使用
+
+用左右方向键翻页，按 `M` 打开目录，按 `Home` 或 `End` 到达首尾。手机可横向滑动翻页。当前页码和 PR 筛选条件可随链接分享。
+
+本站使用静态 HTML、CSS 和 JavaScript，无需构建。下载仓库后打开 `index.html` 即可阅读，也可在仓库根目录运行 `python -m http.server 8000` 预览。展示方式参考 [CP‑Viz 技术讲解](https://pisceskkk.github.io/CP-Viz/va-onboarding/#slide=1)。
