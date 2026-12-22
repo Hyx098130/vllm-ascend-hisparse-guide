@@ -12,11 +12,17 @@
 | [16–20 · Qwen3.8-Flash-Next](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=16) | 选择模型层，展开 QSA 分组。区分通用 PP 支持和 A3 上 P 端 PP4 的分支验证。 | [Qwen3.8 专题](https://hyx098130.github.io/vllm-ascend-hisparse-guide/qsa.html) |
 | [21–24 · Qwen4-35B-A3B](https://hyx098130.github.io/vllm-ascend-hisparse-guide/#slide=21) | 追踪模型注册，比较两款模型的主 KV 容量，查看需要单独验证的项目。 | [Qwen4 专题](https://hyx098130.github.io/vllm-ascend-hisparse-guide/qwen4.html) |
 
+## [A5 上的 C8 实验 · 128K 纯 D 回填](https://hyx098130.github.io/vllm-ascend-hisparse-guide/c8-replay.html)
+
+112 并发时，原生 C8 页按需回填的实测值为 **374.55 MB/卡/步**。在同一段真实 TopK 轨迹和相同缓存预算下，离线回放得到 LRU **62.16 MB**、RPLRU **61.21 MB**、全局 Hot Pool **54.01 MB**。全局池预计少搬 **85.58%**，其中大部分收益用局部 LRU 就能获得。
+
+实验保持 MTP2 和解码全图模式，前 32 步用于预热缓存。[交互页](https://hyx098130.github.io/vllm-ascend-hisparse-guide/c8-replay.html)可切换并发、全窗和固定总槽数，查看 12 层的回填差异及溢出。三种策略的回填量是模拟值，实际 TPOT 和吞吐仍需上卡验证。
+
 ## 代码基线与证据
 
 2026 年 12 月 21 日核对 [vLLM-Ascend 104809d1](https://github.com/vllm-project/vllm-ascend/tree/104809d1f1d11e894edcf38ae4da2403720dc03d) 与[配套的 vLLM 99330f37](https://github.com/vllm-project/vllm/tree/99330f377dc502ffdfeec5a9912aa884f61cf871)。[索引](https://hyx098130.github.io/vllm-ascend-hisparse-guide/changes.html) 收录 68 个相关 PR，支持按关键词、方向及合入状态筛选。状态为核对时的快照，后续进展请查看原 PR。
 
-交互算例用于解释机制。性能和精度数据来自上游 PR 的测试记录，阅读时请同时核对硬件、代码版本和并行配置。容量计算器只计主 KV 有效载荷。模型共用实现时，仍需分别验证正确性、回填路径和性能。
+交互算例用于解释机制。上游 PR 的测试记录与本站的 C8 纯 D 实验分别标明来源，阅读时请同时核对硬件、代码版本和并行配置。容量计算器只计主 KV 有效载荷。模型共用实现时，仍需分别验证正确性、回填路径和性能。
 
 ## 使用
 

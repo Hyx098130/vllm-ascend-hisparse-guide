@@ -15,6 +15,7 @@
       <a href="#pd">PD 配置</a>
       <a href="#pp">并行</a>
       <a href="#c8">C8</a>
+      <a href="c8-replay.html">回填实验</a>
       <a href="#pool">池化</a>
       <a href="#validation">验收</a>
       <a href="changes.html">PR 索引</a>
@@ -25,7 +26,7 @@
     <h1>Qwen3.8-Flash-Next 的 HiSparse 部署与验收</h1>
     <p class="lead">P 端算好一段长输入后，D 端要接收主 KV、压缩索引和两类状态。沿着一次请求，查看每份数据落在哪里，哪些操作可以并行，以及怎样证明服务确实从 Host 取回了 KV。</p>
     <p class="callout"><strong>优先从 BF16 KV、两端 TP2 开始。</strong>12 月 19 日合入的 <a href="https://github.com/vllm-project/vllm-ascend/pull/23998">#23998</a> 覆盖 A5 上的 Mooncake MemFabric Pull 和逐层 Push。A3 上 P PP4 → D DP4 已有独立分支实测。<a href="#c8">C8</a>、<a href="#pool">PCP 与池化</a>、<a href="#pp">D 端 PP2</a> 各有单独的代码与验证范围。</p>
-    <p class="source">本文的主线指 <a href="https://github.com/vllm-project/vllm-ascend/tree/104809d1f1d11e894edcf38ae4da2403720dc03d">Ascend 104809d1</a> 与其<a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/.github/vllm-main-verified.commit">配套 Core 99330f37</a>。下列测试均来自 PR 作者，具体修订和环境见原文。本文只讨论 Qwen3.8-Flash-Next 的文本推理，<a href="qwen4.html">Qwen4-35B-A3B 需单独确认</a>。</p>
+    <p class="source">本文的主线指 <a href="https://github.com/vllm-project/vllm-ascend/tree/104809d1f1d11e894edcf38ae4da2403720dc03d">Ascend 104809d1</a> 与其<a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/.github/vllm-main-verified.commit">配套 Core 99330f37</a>。除单列的 A5 回填实验外，其余测试均引自 PR 作者，具体修订和环境见原文。本文只讨论 Qwen3.8-Flash-Next 的文本推理，<a href="qwen4.html">Qwen4-35B-A3B 需单独确认</a>。</p>
 
     <section id="decode">
       <h2>01　一次 Decode，QSA 如何把组号变成物理行号</h2>
@@ -159,6 +160,7 @@
 
     <section id="c8">
       <h2>04　C8 还要传量化参数</h2>
+      <p class="callout"><strong>独立实验 · A5 上的 C8 纯 D</strong>　相邻解码步会重复读取一部分冷组。112 并发、MTP2、全图解码时，预热 32 步后的实际回填为 374.55 MB/卡/步。沿同一条轨迹模拟跨步保留，局部 LRU 预计降至 62.16 MB，全局 Hot Pool 降至 54.01 MB。这个实验只评估 D 端读取，不能用来判断 P/D 传输或端到端时延。<a href="c8-replay.html">切换缓存预算，查看 12 层的回填与命中率 →</a></p>
       <p><strong>主线 QSA HiSparse 使用 BF16 KV。</strong><a href="https://github.com/vllm-project/vllm-ascend/pull/26333">普通 W4A8C8 PD 的部署示例</a>已合入。启用 HiSparse 后还会经过 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/qsa.py#L2107-L2110">QSA 的 INT8 检查</a> 和 <a href="https://github.com/vllm-project/vllm-ascend/blob/104809d1f1d11e894edcf38ae4da2403720dc03d/vllm_ascend/models/qwen4_exp/hisparse.py#L146-L158">主 KV 的 BF16 类型检查</a>。</p>
       <p><a href="https://github.com/vllm-project/vllm-ascend/pull/25586">草稿 #25586</a> 把原生 C8 页面导入 D 的 Host 行。P 传送 K、V 和动态 K 缩放因子，D 从相同校准权重中取得 V 缩放因子。Resolver 找到物理行后，由量化 GBSA 消费这些数据。</p>
       <div class="table-wrap">
